@@ -43,7 +43,6 @@ pub(super) struct LoopContext<'a> {
     pub norm_depth0: &'a [Vec<Option<f32>>],
     pub tracks: &'a [FeatureTrack],
     pub cameras: &'a [PinholeCamera],
-    pub idcam: &'a PinholeCamera,
     pub tcfg: &'a TriangulationConfig,
     pub a0: usize,
     pub config: &'a ReconstructionConfig,
@@ -62,7 +61,8 @@ pub(super) enum KeepMap {
     LocalErrorGrew,
 }
 
-/// Re-solves the map against the verified revisits that it does not hold yet.
+/// Re-solves the map against the verified revisits that it does not hold yet. `stats` counts the
+/// work of a result that is kept, but not its time.
 ///
 /// The pose graph lowers the error of a false loop as well as that of a true one, so its cost
 /// proves nothing. The result is kept only if, after bundle adjustment, the loops hold and the
@@ -84,21 +84,17 @@ pub(super) fn close_loops(
         loop_candidates(ctx.norm0, ctx.tracks, &map.poses, LOCAL_BA_NEIGHBOURS)
             .iter()
             .filter(|c| !ctx.holds_pair(map, c.a, c.b))
-            .filter_map(|c| verify_loop_pair(c, ctx.tracks, ctx.cameras, ctx.idcam))
+            .filter_map(|c| verify_loop_pair(c, ctx.tracks, ctx.cameras, &PinholeCamera::IDENTITY))
             .collect();
-    let (Some(first), Some(last)) = (
-        loops.iter().map(|v| v.a).min(),
-        loops.iter().map(|v| v.b).max(),
-    ) else {
-        return Err(KeepMap::NoOpenLoop);
-    };
+    let first = (loops.iter().map(|v| v.a).min()).ok_or(KeepMap::NoOpenLoop)?;
+    let last = (loops.iter().map(|v| v.b).max()).ok_or(KeepMap::NoOpenLoop)?;
 
     let runs = LocalRuns::new(ctx.norm0, &map.poses);
     let mut closed = solve_pose_graph(map, &loops, &runs, ctx).ok_or(KeepMap::NoSolve)?;
-    let counts = (stats.completed_obs, stats.filtered_points);
-    ctx.maintain(&mut closed, stats);
+    let mut work = SfmStats::default();
+    ctx.maintain(&mut closed, &mut work);
     ctx.refine(&mut closed)?;
-    ctx.maintain(&mut closed, stats);
+    ctx.maintain(&mut closed, &mut work);
 
     // The grow loop may hand over a map it has not fully refined. Without the same solve, that
     // alone could make the closed map look better.
@@ -107,26 +103,20 @@ pub(super) fn close_loops(
 
     let error = |m: &LoopMap| runs.median_error(&m.poses, first, last, ctx);
     let (before, after) = (error(&open), error(&closed));
-    let verdict = if !loops.iter().all(|v| ctx.holds_pair(&closed, v.a, v.b)) {
-        Err(KeepMap::LoopStillOpen)
-    } else if !after.is_finite() || after > MAX_LOCAL_ERROR_GROWTH * before {
-        Err(KeepMap::LocalErrorGrew)
-    } else {
-        Ok(())
-    };
+    let held = (loops.iter()).filter(|v| ctx.holds_pair(&closed, v.a, v.b));
+    let (held, n) = (held.count(), loops.len());
     if std::env::var_os("KORNIA_CALIB_DEBUG").is_some() {
-        for v in &loops {
-            eprintln!(
-                "[calib] loop: ({},{}) support={} parallax={:.1}",
-                v.a, v.b, v.support, v.parallax_deg
-            );
-        }
-        eprintln!("[calib] loop: local error {before:.2e} -> {after:.2e}, verdict {verdict:?}");
+        eprintln!("[calib] loop: closed {held} of {n}, local error {before:.2e} -> {after:.2e}");
     }
-    if verdict.is_err() {
-        (stats.completed_obs, stats.filtered_points) = counts;
+    if held < n {
+        return Err(KeepMap::LoopStillOpen);
     }
-    verdict.map(|()| closed)
+    if !after.is_finite() || after > MAX_LOCAL_ERROR_GROWTH * before {
+        return Err(KeepMap::LocalErrorGrew);
+    }
+    stats.completed_obs += work.completed_obs;
+    stats.filtered_points += work.filtered_points;
+    Ok(closed)
 }
 
 /// `map` with its poses corrected by a pose graph, and each point moved with a view that sees it.
@@ -143,12 +133,8 @@ pub(super) fn solve_pose_graph(
 ) -> Option<LoopMap> {
     let points = runs.triangulate(&map.poses, ctx);
     let depth = |view: usize, p: &Vec3F64| map.poses[view].map(|t| t.transform_point(p).z);
-    let unit = median(
-        points
-            .iter()
-            .filter_map(|(run, p)| depth(runs.rows[*run][0].0, p))
-            .collect(),
-    )?;
+    let depths = (points.iter()).filter_map(|(run, p)| depth(runs.rows[*run][0].0, p));
+    let unit = median(depths.collect())?;
     let edge = |a: usize, b: usize, t_a_to_b: Pose3d, length: f64| {
         Some(PgoEdge {
             pose_a: a,
@@ -158,9 +144,8 @@ pub(super) fn solve_pose_graph(
         })
     };
 
-    let views: Vec<usize> = (0..map.poses.len())
-        .filter(|c| map.poses[*c].is_some())
-        .collect();
+    let all = 0..map.poses.len();
+    let views: Vec<usize> = all.filter(|c| map.poses[*c].is_some()).collect();
     let mut edges = Vec::with_capacity(views.len() + loops.len());
     for w in views.windows(2) {
         let t_a_to_b = Pose3d::between(&map.poses[w[0]]?, &map.poses[w[1]]?);
@@ -183,7 +168,13 @@ pub(super) fn solve_pose_graph(
                 };
                 let mut q = HashMap::new();
                 let sightings = [vec![(0, uv_near), (1, uv_far)]];
-                triangulate_new(&mut q, &sightings, &pair, ctx.idcam, ctx.tcfg);
+                triangulate_new(
+                    &mut q,
+                    &sightings,
+                    &pair,
+                    &PinholeCamera::IDENTITY,
+                    ctx.tcfg,
+                );
                 scales.extend(q.get(&0).and_then(|q| Some(depth(near, p)? / q.z)));
             }
         }
@@ -195,15 +186,11 @@ pub(super) fn solve_pose_graph(
         return None;
     }
 
-    let start: Vec<Pose3d> = map
-        .poses
-        .iter()
+    let start: Vec<Pose3d> = (map.poses.iter())
         .map(|p| scaled(&p.unwrap_or(Pose3d::IDENTITY), 1.0 / unit))
         .collect();
-    let solved = pose_graph_optimize(&start, &edges, &[ctx.a0], &PgoParams::default()).ok()?;
-    if !solved.converged {
-        return None;
-    }
+    let solved = pose_graph_optimize(&start, &edges, &[ctx.a0], &PgoParams::default());
+    let solved = solved.ok().filter(|s| s.converged)?;
 
     let mut out = map.clone();
     for &c in &views {
@@ -233,10 +220,9 @@ impl LoopContext<'_> {
                 continue;
             };
             let fits = |view: usize, uv: Vec2F64| {
-                let error = map.poses[view]
-                    .zip(map.point3d.get(&ti))
-                    .and_then(|(pose, p)| norm_residual(&pose, *p, uv));
-                error.is_some_and(|e| e <= self.threshold())
+                let seen = map.poses[view].zip(map.point3d.get(&ti));
+                seen.and_then(|(pose, p)| norm_residual(&pose, *p, uv))
+                    .is_some_and(|e| e <= self.threshold())
             };
             shared += 1;
             held += usize::from(fits(a, uv_a) && fits(b, uv_b));
@@ -250,7 +236,7 @@ impl LoopContext<'_> {
             &mut map.point3d,
             &map.norm,
             &map.norm_depth,
-            self.idcam,
+            &PinholeCamera::IDENTITY,
             self.a0,
             self.config,
             None,
@@ -266,23 +252,10 @@ impl LoopContext<'_> {
     fn maintain(&self, map: &mut LoopMap, stats: &mut SfmStats) {
         let (cloud, norm, depth) = (&mut map.point3d, &mut map.norm, &mut map.norm_depth);
         let (poses, threshold) = (&map.poses, self.threshold());
-        let start = std::time::Instant::now();
+        let (norm0, depth0) = (self.norm0, self.norm_depth0);
         stats.filtered_points += filter_points(cloud, norm, depth, poses, threshold);
-        let filtered = std::time::Instant::now();
-        stats.completed_obs += complete_tracks(
-            cloud,
-            norm,
-            depth,
-            self.norm0,
-            self.norm_depth0,
-            poses,
-            threshold,
-        );
-        let completed = std::time::Instant::now();
-        triangulate_new(cloud, norm, poses, self.idcam, self.tcfg);
-        stats.filter_secs += (filtered - start).as_secs_f64();
-        stats.complete_secs += (completed - filtered).as_secs_f64();
-        stats.triangulate_secs += completed.elapsed().as_secs_f64();
+        stats.completed_obs += complete_tracks(cloud, norm, depth, norm0, depth0, poses, threshold);
+        triangulate_new(cloud, norm, poses, &PinholeCamera::IDENTITY, self.tcfg);
     }
 }
 
@@ -299,11 +272,8 @@ impl LocalRuns {
     pub(super) fn new(norm0: &[Row], poses: &[Option<Pose3d>]) -> Self {
         let (mut rows, mut track) = (Vec::new(), Vec::new());
         for (ti, row) in norm0.iter().enumerate() {
-            let mut row: Row = row
-                .iter()
-                .copied()
-                .filter(|(c, _)| poses[*c].is_some())
-                .collect();
+            let registered = row.iter().filter(|(c, _)| poses[*c].is_some());
+            let mut row: Row = registered.copied().collect();
             row.sort_unstable_by_key(|(c, _)| *c);
             for run in row.chunk_by(|x, y| y.0 - x.0 <= LOCAL_BA_NEIGHBOURS) {
                 if run.len() >= 2 {
@@ -318,7 +288,13 @@ impl LocalRuns {
     /// One point per run, from that run alone.
     fn triangulate(&self, poses: &[Option<Pose3d>], ctx: &LoopContext) -> HashMap<usize, Vec3F64> {
         let mut points = HashMap::new();
-        triangulate_new(&mut points, &self.rows, poses, ctx.idcam, ctx.tcfg);
+        triangulate_new(
+            &mut points,
+            &self.rows,
+            poses,
+            &PinholeCamera::IDENTITY,
+            ctx.tcfg,
+        );
         points
     }
 
@@ -333,14 +309,11 @@ impl LocalRuns {
     ) -> f64 {
         let points = self.triangulate(poses, ctx);
         let mut errors = Vec::new();
-        for (run, row) in self.rows.iter().enumerate() {
-            if row.iter().any(|(c, _)| *c < first || *c > last) {
-                continue;
-            }
+        let inside = |row: &Row| row.iter().all(|(c, _)| (first..=last).contains(c));
+        for (run, row) in (self.rows.iter().enumerate()).filter(|(_, row)| inside(row)) {
             errors.extend(row.iter().map(|(c, uv)| {
-                poses[*c]
-                    .zip(points.get(&run))
-                    .and_then(|(pose, p)| norm_residual(&pose, *p, *uv))
+                let seen = poses[*c].zip(points.get(&run));
+                seen.and_then(|(pose, p)| norm_residual(&pose, *p, *uv))
                     .unwrap_or(f64::INFINITY)
             }));
         }

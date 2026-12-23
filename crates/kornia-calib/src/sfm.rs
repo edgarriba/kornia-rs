@@ -504,6 +504,41 @@ fn loop_accepts(solve: &TwoViewSolve) -> bool {
     solve.inlier_parallax_deg >= MIN_SEED_PARALLAX_DEG
 }
 
+/// Report the loop front-end's verdicts when `KORNIA_CALIB_DEBUG` is set.
+///
+/// Diagnostic only: it changes no pose, no point and no statistic. It covers every candidate of the
+/// finished map (`[calib] loop:` lines on stderr), also those that [`loop_closure`] skips because
+/// the map holds them.
+fn debug_loop_candidates(
+    norm0: &[Vec<(usize, Vec2F64)>],
+    poses: &[Option<Pose3d>],
+    tracks: &[FeatureTrack],
+    cameras: &[PinholeCamera],
+    idcam: &PinholeCamera,
+) {
+    if std::env::var_os("KORNIA_CALIB_DEBUG").is_none() {
+        return;
+    }
+    let candidates = loop_candidates(norm0, tracks, poses, LOCAL_BA_NEIGHBOURS);
+    eprintln!("[calib] loop: {} candidate(s)", candidates.len());
+    for c in &candidates {
+        match verify_loop_pair(c, tracks, cameras, idcam) {
+            Some(v) => eprintln!(
+                "[calib] loop: ({},{}) shared={} support={} parallax={:.1} t_dir=({:.2},{:.2},{:.2}) accepted",
+                v.a,
+                v.b,
+                c.shared,
+                v.support,
+                v.parallax_deg,
+                v.t_a_to_b.translation.x,
+                v.t_a_to_b.translation.y,
+                v.t_a_to_b.translation.z
+            ),
+            None => eprintln!("[calib] loop: ({},{}) shared={} rejected", c.a, c.b, c.shared),
+        }
+    }
+}
+
 /// Bundle-adjust and write the result back into the growing state.
 ///
 /// `free` restricts which cameras may move: `None` frees every registered camera (a global BA),
@@ -584,10 +619,9 @@ fn refine_in_place(
 /// [`ReconstructionConfig::depth_prior_rel_sigma`], re-gauged per
 /// [`ReconstructionConfig::depth_per_keyframe_scale`].
 ///
-/// Views that return to an earlier place close the loop if the tracks link the two passes. If the
-/// map comes out torn there, a pose graph closes it before the final bundle adjustment, unless
-/// that makes the rest of the map fit worse. A place that looks exactly like another one can still
-/// be mistaken for it: keep such links out of `tracks`.
+/// Tracks that link two passes of the same place close a loop. If drift tears it open, a pose graph
+/// closes it, unless the rest of the map then fits worse. Keep links between look-alike places out
+/// of `tracks`: small false loops go unnoticed.
 ///
 /// # Returns
 ///
@@ -653,18 +687,18 @@ pub fn reconstruct(
     )
 }
 
-/// [`reconstruct`], with its three behaviour-defining choices switchable off.
+/// [`reconstruct`], with its two behaviour-defining choices switchable off.
 ///
 /// `growth_ba: false` leaves only the terminal solve — the arrangement this file had before the
 /// local and periodic solves were added. `ranked_seed: false` restricts bootstrap selection to the
 /// single most-shared-tracks pair — the arrangement this file had before the seed was chosen on
-/// geometry. `close_loops: false` leaves out the stage in [`loop_closure`]. They exist so
-/// `growth_ba_keeps_the_long_tracks_a_terminal_solve_alone_loses`,
-/// `ranked_bootstrap_registers_more_views_than_the_most_shared_tracks_seed` and
-/// `reconstruct_is_more_accurate_with_the_stage` can measure the two
+/// geometry. Both exist so
+/// `growth_ba_keeps_the_long_tracks_a_terminal_solve_alone_loses` and
+/// `ranked_bootstrap_registers_more_views_than_the_most_shared_tracks_seed` can measure the two
 /// arms of the same pipeline against each other on one scene, instead of asserting that the current
 /// arm is merely "good enough" — an assertion that would pass on a no-op change. Deliberately NOT
-/// public: a caller has no reason to ask for the worse arm.
+/// public: a caller has no reason to ask for the worse arm. `close_loops: false` leaves out
+/// [`loop_closure`], for the same kind of test.
 #[allow(clippy::too_many_arguments)]
 fn reconstruct_inner(
     cameras: &[PinholeCamera],
@@ -940,17 +974,13 @@ fn reconstruct_inner(
             norm_depth0: &norm_depth0,
             tracks,
             cameras,
-            idcam: &idcam,
             tcfg: &tcfg,
             a0,
             config,
         };
-        LoopMap {
-            poses,
-            point3d,
-            norm,
-            norm_depth,
-        } = loop_closure::close_loops(&map, &context, &mut stats).unwrap_or(map);
+        let map = loop_closure::close_loops(&map, &context, &mut stats).unwrap_or(map);
+        (poses, point3d) = (map.poses, map.point3d);
+        (norm, norm_depth) = (map.norm, map.norm_depth);
     }
 
     // --- Bundle adjustment: all track points free, the reference camera (a0) fixed to anchor gauge. ---
@@ -1049,6 +1079,8 @@ fn reconstruct_inner(
     } else {
         None
     };
+
+    debug_loop_candidates(&norm0, &poses, tracks, cameras, &idcam);
 
     let registered: Vec<bool> = poses.iter().map(|p| p.is_some()).collect();
 

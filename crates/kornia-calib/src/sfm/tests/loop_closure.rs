@@ -178,7 +178,9 @@ impl Torn {
             let loops: Vec<VerifiedLoop> =
                 loop_candidates(ctx.norm0, ctx.tracks, &map.poses, LOCAL_BA_NEIGHBOURS)
                     .iter()
-                    .filter_map(|c| verify_loop_pair(c, ctx.tracks, ctx.cameras, ctx.idcam))
+                    .filter_map(|c| {
+                        verify_loop_pair(c, ctx.tracks, ctx.cameras, &PinholeCamera::IDENTITY)
+                    })
                     .collect();
             assert!(!loops.is_empty(), "the walk must revisit its start");
             let runs = LocalRuns::new(ctx.norm0, &map.poses);
@@ -194,7 +196,6 @@ impl Torn {
             norm_depth0: &norm_depth0,
             tracks: &self.scene.tracks,
             cameras: &self.scene.cams,
-            idcam: &PinholeCamera::IDENTITY,
             tcfg: &TriangulationConfig {
                 min_parallax_deg: self.config.min_parallax_deg,
                 max_reprojection_error: self.config.max_reprojection_error,
@@ -341,12 +342,13 @@ fn leaves_a_walk_without_a_loop_unchanged() {
     assert_same_map(&without, &reconstruct_walk(&scene, &config, true));
 }
 
-/// Growth closes most loops itself. With a strict filter and a focal length 5% off, these two
-/// walks reach the stage with an open one.
+/// Growth closes most loops itself. With a strict filter and a focal length 5% off, these walks
+/// reach the stage with an open one. On the last, bundle adjustment tears it open again, and
+/// keeping that result would triple the error.
 #[test]
 #[cfg_attr(
     debug_assertions,
-    ignore = "four reconstructions of 100 views; runs in the release test job"
+    ignore = "six reconstructions of 100 views; runs in the release test job"
 )]
 fn reconstruct_is_more_accurate_with_the_stage() {
     let config = ReconstructionConfig {
@@ -354,7 +356,7 @@ fn reconstruct_is_more_accurate_with_the_stage() {
         robust_scale_sq: 0.004f32.powi(2),
         ..ReconstructionConfig::new(0.0)
     };
-    let gains = [8, 18].map(|seed| {
+    let gains = [8, 18, 19].map(|seed| {
         let walk = Walk {
             focal: 1.05,
             linked: 0.3,
@@ -371,6 +373,6 @@ fn reconstruct_is_more_accurate_with_the_stage() {
         assert!(with <= without, "seed {seed}: ATE {without} -> {with}");
         without / with
     });
-    // One is enough: which of the two maps tears depends on the rounding of the platform.
+    // One is enough: which of the maps tears depends on the rounding of the platform.
     assert!(gains.iter().any(|g| *g > 1.5), "gains {gains:?}");
 }
