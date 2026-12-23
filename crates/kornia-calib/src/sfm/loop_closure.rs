@@ -18,11 +18,12 @@ use super::{
 };
 use crate::types::{FeatureTrack, ReconstructionConfig, SfmStats};
 
-/// How much the median error of the loop-free evidence may grow when a loop closes.
+/// Error that closing a loop may add, in quadrature, to the median error of the loop-free evidence:
+/// 0.1 px at a focal length of 500 px. Unlike in a ratio, pixel noise cancels out.
 ///
-/// On synthetic walks of 100 to 300 views, true loops raised it by less than 1%, and by up to 3%
-/// with a focal length 3% off. False loops that strain the walk as little as that pass too.
-const MAX_LOCAL_ERROR_GROWTH: f64 = 1.05;
+/// On synthetic walks, true loops added up to 1.8e-4 with a focal length up to 3% off, and false
+/// loops that shift the end by 3% of the walk added 2.2e-4 or more.
+const MAX_LOCAL_STRAIN: f64 = 2e-4;
 
 /// Normalized observations of one track, as `(view, point)`.
 type Row = Vec<(usize, Vec2F64)>;
@@ -69,8 +70,8 @@ pub(super) enum KeepMap {
 /// observations fit as well as before once every track is cut at its loop gap, which takes the
 /// loop itself out of the comparison.
 ///
-/// A false loop whose shift is within the drift the walk could have accumulated passes that test:
-/// nothing in the tracks tells the two apart. Scale drift is not modelled by the pose graph.
+/// A false loop that bends the walk less than [`MAX_LOCAL_STRAIN`] shows still passes, even if it
+/// shifts the end further than drift would. Scale drift is not modelled by the pose graph.
 ///
 /// # Errors
 ///
@@ -111,7 +112,7 @@ pub(super) fn close_loops(
     if held < n {
         return Err(KeepMap::LoopStillOpen);
     }
-    if !after.is_finite() || after > MAX_LOCAL_ERROR_GROWTH * before {
+    if !after.is_finite() || after > before.hypot(MAX_LOCAL_STRAIN) {
         return Err(KeepMap::LocalErrorGrew);
     }
     stats.completed_obs += work.completed_obs;

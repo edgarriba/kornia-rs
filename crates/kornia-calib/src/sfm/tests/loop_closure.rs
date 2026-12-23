@@ -299,9 +299,11 @@ fn pose_graph_brings_the_ends_together_at_any_map_scale() {
 /// geometry cannot object, and neither can other pairs: all of them agree on the same shift.
 #[test]
 fn rejects_a_loop_to_a_copy_of_the_place() {
-    for seed in [7, 8] {
+    // The last shift is 3% of the walk, with pixels noisy enough to hide it from an error ratio.
+    for (climb, noise_px, seed) in [(3.0, 0.5, 7), (3.0, 0.5, 8), (1.5, 1.0, 7)] {
         let walk = Walk {
-            climb: 3.0,
+            climb,
+            noise_px,
             seed,
             ..WALK
         };
