@@ -21,14 +21,16 @@ use std::collections::{HashMap, HashSet};
 use kornia_3d::ba::{BaMotionPrior, BaObservation, BaParams, BaPosePrior, BaResult};
 use kornia_3d::ba_schur::bundle_adjust_schur_with_all_priors;
 use kornia_3d::camera::PinholeCamera;
-use kornia_3d::pgo::{pose_graph_optimize, PgoEdge, PgoParams};
 use kornia_3d::pnp::{solve_pnp_ransac_normalized, PnPMethod, RansacParams as PnpRansacParams};
 use kornia_3d::pose::{
     decompose_essential, ransac_essential_5pt, ransac_fundamental, ransac_homography,
     triangulate_matched_points, Pose3d, RansacParams as TvRp, TriangulationConfig,
 };
 use kornia_3d::ransac::RobustKernelKind;
-use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec2F64, Vec3AF32, Vec3F64, SE3F64};
+use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec2F64, Vec3AF32, Vec3F64};
+
+mod loop_closure;
+use loop_closure::{LoopContext, LoopMap};
 
 use crate::error::CalibError;
 use crate::types::SfmStats;
@@ -104,14 +106,6 @@ const MIN_SEED_PARALLAX_DEG: f64 = 1.5;
 /// below it is not a weak candidate, it is an unsolvable one. The bootstrap selector and the loop
 /// front-end share the constant so the two cannot drift apart.
 const MIN_PAIR_CORRESPONDENCES: usize = 8;
-
-/// A loop solve must have at least this much residual to be worth applying.
-///
-/// `loop_residual` mixes radians and direction error, so this is about 0.06 degrees — two orders of
-/// magnitude below [`MIN_SEED_PARALLAX_DEG`], the smallest parallax the front-end accepts. It is a
-/// numerical guard against pulling a map that is already closed toward the RANSAC estimate, not a
-/// quality threshold; the support witness decides whether a solve is real.
-const MIN_LOOP_RESIDUAL_RAD: f64 = 1e-3;
 
 /// Loop candidates verified per reconstruction.
 ///
@@ -510,355 +504,6 @@ fn loop_accepts(solve: &TwoViewSolve) -> bool {
     solve.inlier_parallax_deg >= MIN_SEED_PARALLAX_DEG
 }
 
-/// Build the pose graph for one solve.
-///
-/// Two kinds of edge, both measured in the *current* map's scale:
-///
-/// * **odometry** between consecutive registered views, weight 1 — the chain that carries the
-///   existing geometry into the solve;
-/// * **loop** for every verified revisit, weight 0.5 — `verify_loop_pair` returns a unit translation,
-///   because a monocular pair constrains the direction of motion and not its length. Feeding a
-///   unit translation into a graph whose odometry edges carry metres would shrink the map, so the
-///   direction is rescaled to the distance the two camera centres currently have. That distance is
-///   taken from the map being corrected, which is the standard monocular compromise: the edge is a
-///   rotation + direction constraint with a distance prior.
-///
-/// `node_of` maps camera index → graph node; `node_cams[node]` is that node's camera. Both are
-/// built from the registered views only, in ascending camera order, so the edge list is a
-/// deterministic function of the input.
-fn loop_graph_edges(
-    node_cams: &[usize],
-    node_of: &HashMap<usize, usize>,
-    poses: &[Option<Pose3d>],
-    loops: &[VerifiedLoop],
-) -> (Vec<PgoEdge>, usize) {
-    let mut edges = Vec::with_capacity(node_cams.len() + loops.len());
-    let mut loop_edges = 0usize;
-    // Chain every consecutive registered view. Two views either side of an unregistered index are
-    // still related by the map (bundle adjustment solved both against shared points), so the edge
-    // is a measurement, not a fabrication — and skipping it would split the graph, leaving a
-    // component joined only by a loop edge to be translated rigidly onto it. The chain is complete
-    // by construction, so every loop endpoint is connected to the fixed node.
-    for node in 0..node_cams.len().saturating_sub(1) {
-        let (Some(ta), Some(tb)) = (poses[node_cams[node]], poses[node_cams[node + 1]]) else {
-            continue;
-        };
-        edges.push(PgoEdge {
-            pose_a: node,
-            pose_b: node + 1,
-            t_ab_meas: Pose3d::between(&ta, &tb).to_se3().unwrap_or(SE3F64::IDENTITY),
-            weight: 1.0,
-        });
-    }
-    for v in loops {
-        let (Some(&na), Some(&nb)) = (node_of.get(&v.a), node_of.get(&v.b)) else {
-            continue;
-        };
-        let (Some(ta), Some(tb)) = (poses[v.a], poses[v.b]) else {
-            continue;
-        };
-        let ca = ta.inverse().translation;
-        let cb = tb.inverse().translation;
-        let baseline = (ca - cb).length();
-        if !baseline.is_finite() || baseline < 1e-9 {
-            continue;
-        }
-        let t = v.t_a_to_b.translation;
-        let measured = Pose3d::new(
-            v.t_a_to_b.rotation,
-            Vec3F64::new(t.x * baseline, t.y * baseline, t.z * baseline),
-        );
-        edges.push(PgoEdge {
-            pose_a: na,
-            pose_b: nb,
-            t_ab_meas: measured.to_se3().unwrap_or(SE3F64::IDENTITY),
-            // Half the odometry weight: the constraint is a RANSAC-verified measurement between
-            // two drifted ends, not a propagated one. Cost scales with weight squared, so this is
-            // a quarter of the chain's pull, which is the intent.
-            weight: 0.5,
-        });
-        loop_edges += 1;
-    }
-    (edges, loop_edges)
-}
-
-/// Mean loop-edge error under `poses`, in radians plus direction error.
-///
-/// Solver-independent: it measures exactly what the pose graph exists to reduce, so it can gate
-/// the write-back today and stay meaningful next to #1478's returned costs.
-fn loop_residual(poses: &[Option<Pose3d>], loops: &[VerifiedLoop]) -> f64 {
-    let mut sum = 0.0;
-    let mut n = 0usize;
-    for v in loops {
-        let (Some(ta), Some(tb)) = (poses[v.a], poses[v.b]) else {
-            continue;
-        };
-        let current = Pose3d::between(&ta, &tb);
-        let baseline = current.translation.length();
-        if !baseline.is_finite() || baseline < 1e-12 {
-            // Coincident centres have no direction to score; a solve that collapses them must not
-            // read as a perfect match.
-            return f64::INFINITY;
-        }
-        let m = (current.rotation * v.t_a_to_b.rotation.transpose()).to_cols_array();
-        let cos = ((m[0] + m[4] + m[8] - 1.0) * 0.5).clamp(-1.0, 1.0);
-        let direction = current
-            .translation
-            .normalize()
-            .dot(v.t_a_to_b.translation.normalize());
-        sum += cos.acos() + (1.0 - direction).max(0.0);
-        n += 1;
-    }
-    if n == 0 {
-        f64::INFINITY
-    } else {
-        sum / n as f64
-    }
-}
-
-/// Pristine observations that reproject within `max_residual` under `poses` and `point3d`.
-///
-/// This is the stage's outside witness. The pose graph minimises its own edge residuals, so a gate
-/// on that number cannot tell a true loop from a false one — a wrong loop lowers it just as well.
-/// Counting how much of the original evidence the rebuilt map explains measures something the
-/// solver did not optimise.
-fn supported_observations(
-    point3d: &HashMap<usize, Vec3F64>,
-    norm0: &[Vec<(usize, Vec2F64)>],
-    poses: &[Option<Pose3d>],
-    max_residual: f64,
-) -> usize {
-    let mut supported = 0usize;
-    for (ti, p) in point3d {
-        let Some(obs) = norm0.get(*ti) else {
-            continue;
-        };
-        for (c, uv) in obs {
-            let Some(pose) = poses[*c] else {
-                continue;
-            };
-            if norm_residual(&pose, *p, *uv).is_some_and(|e| e <= max_residual) {
-                supported += 1;
-            }
-        }
-    }
-    supported
-}
-
-/// Write the pre-solve poses back after a rejected rebuild.
-fn restore_poses(poses: &mut [Option<Pose3d>], node_cams: &[usize], graph_poses: &[Pose3d]) {
-    for (node, cam) in node_cams.iter().enumerate() {
-        poses[*cam] = Some(graph_poses[node]);
-    }
-}
-
-/// Re-solve the registered poses against verified loop edges.
-///
-/// Runs between the grow loop's final maintenance pass and the terminal bundle adjustment, so the
-/// terminal solve and everything downstream see the closed map. Returns whether the map was
-/// replaced.
-///
-/// Best-effort by construction: no candidate, no verified pair, a solver error, a non-converged
-/// solve or a pose-count mismatch all leave `poses`, `point3d` and `norm` exactly as they were.
-/// The stage never turns a working reconstruction into an error.
-///
-/// After an accepted solve the point cloud is rebuilt from the new poses rather than transformed:
-/// re-triangulation is deterministic, needs no sim(3) propagation, and lets the existing filter and
-/// track-completion passes judge the new geometry.
-#[allow(clippy::too_many_arguments)]
-fn loop_closure_stage(
-    poses: &mut [Option<Pose3d>],
-    point3d: &mut HashMap<usize, Vec3F64>,
-    norm: &mut [Vec<(usize, Vec2F64)>],
-    norm_depth: &mut [Vec<Option<f32>>],
-    norm0: &[Vec<(usize, Vec2F64)>],
-    norm_depth0: &[Vec<Option<f32>>],
-    tracks: &[FeatureTrack],
-    cameras: &[PinholeCamera],
-    idcam: &PinholeCamera,
-    tcfg: &TriangulationConfig,
-    a0: usize,
-    max_reprojection_error: f64,
-    complete: bool,
-    stats: &mut SfmStats,
-) -> bool {
-    let candidates = loop_candidates(norm0, tracks, poses, LOCAL_BA_NEIGHBOURS);
-    if candidates.is_empty() {
-        return false;
-    }
-    let loops: Vec<VerifiedLoop> = candidates
-        .iter()
-        .filter_map(|c| verify_loop_pair(c, tracks, cameras, idcam))
-        .collect();
-    if loops.is_empty() {
-        return false;
-    }
-    let loops: Vec<VerifiedLoop> = loops
-        .into_iter()
-        .filter(|v| {
-            let (Some(ta), Some(tb)) = (poses[v.a], poses[v.b]) else {
-                return false;
-            };
-            let baseline = (ta.inverse().translation - tb.inverse().translation).length();
-            baseline.is_finite() && baseline >= 1e-9
-        })
-        .collect();
-    if loops.is_empty() {
-        return false;
-    }
-    let mut node_cams: Vec<usize> = (0..poses.len()).filter(|c| poses[*c].is_some()).collect();
-    node_cams.sort_unstable();
-    if node_cams.len() < 3 {
-        return false;
-    }
-    let Some(graph_poses) = node_cams
-        .iter()
-        .map(|c| poses[*c])
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let node_of: HashMap<usize, usize> = node_cams
-        .iter()
-        .enumerate()
-        .map(|(node, cam)| (*cam, node))
-        .collect();
-    let Some(&fixed) = node_of.get(&a0) else {
-        return false;
-    };
-    let (edges, loop_edges) = loop_graph_edges(&node_cams, &node_of, poses, &loops);
-    if loop_edges == 0 {
-        return false;
-    }
-    let before = loop_residual(poses, &loops);
-    if !before.is_finite() || before <= MIN_LOOP_RESIDUAL_RAD {
-        return false;
-    }
-    let thresh = FILTER_REPROJ_SLACK * max_reprojection_error;
-    let before_support = supported_observations(point3d, norm0, poses, thresh);
-    let mean_parallax = loops.iter().map(|l| l.parallax_deg).sum::<f64>() / loops.len() as f64;
-    let solved = pose_graph_optimize(&graph_poses, &edges, &[fixed], &PgoParams::default());
-    let solve_accepted = match solved {
-        Ok(result) if result.converged && result.poses.len() == graph_poses.len() => {
-            for (node, cam) in node_cams.iter().enumerate() {
-                poses[*cam] = Some(result.poses[node]);
-            }
-            // A converged solve is not a better map: LM can converge onto a solution that satisfies
-            // the odometry better than the loop. Accept only when the loop edges actually improved.
-            let after = loop_residual(poses, &loops);
-            if after < before {
-                true
-            } else {
-                restore_poses(poses, &node_cams, &graph_poses);
-                false
-            }
-        }
-        _ => false,
-    };
-    let report = |solve_accepted: bool, map_rebuilt: bool, after_support: usize| {
-        if std::env::var_os("KORNIA_CALIB_DEBUG").is_some() {
-            eprintln!(
-                "[calib] loop stage: {} candidate(s), {} verified, {} edge(s), residual {:.4} rad, parallax {:.1} deg, support {before_support}->{after_support}, solve_accepted={solve_accepted}, map_rebuilt={map_rebuilt}",
-                candidates.len(),
-                loops.len(),
-                edges.len(),
-                before,
-                mean_parallax
-            );
-        }
-    };
-    if !solve_accepted {
-        report(false, false, 0);
-        return false;
-    }
-    // Keep the grow-loop cloud until the replacement survives triangulation AND filtering: a
-    // rejected rebuild must leave the caller exactly as the grow loop left it.
-    let old_cloud = std::mem::take(point3d);
-    let norm_backup = norm.to_vec();
-    let depth_backup = norm_depth.to_vec();
-    let t_tri = std::time::Instant::now();
-    let mut rebuilt: HashMap<usize, Vec3F64> = HashMap::new();
-    triangulate_new(&mut rebuilt, norm, poses, idcam, tcfg);
-    stats.triangulate_secs += t_tri.elapsed().as_secs_f64();
-    if rebuilt.is_empty() {
-        *point3d = old_cloud;
-        restore_poses(poses, &node_cams, &graph_poses);
-        report(true, false, 0);
-        return false;
-    }
-    let t_filter = std::time::Instant::now();
-    let filtered = filter_points(&mut rebuilt, norm, norm_depth, poses, thresh);
-    stats.filter_secs += t_filter.elapsed().as_secs_f64();
-    if rebuilt.is_empty() {
-        *point3d = old_cloud;
-        norm.clone_from_slice(&norm_backup);
-        norm_depth.clone_from_slice(&depth_backup);
-        restore_poses(poses, &node_cams, &graph_poses);
-        report(true, false, 0);
-        return false;
-    }
-    let after_support = supported_observations(&rebuilt, norm0, poses, thresh);
-    if after_support < before_support {
-        // The solve lowered its own cost but the map explains less of the original evidence: the
-        // loop is false, or the rebuild is worse. Keep the grow-loop map, including the sightings
-        // the filter shed against the discarded poses.
-        *point3d = old_cloud;
-        norm.clone_from_slice(&norm_backup);
-        norm_depth.clone_from_slice(&depth_backup);
-        restore_poses(poses, &node_cams, &graph_poses);
-        report(true, false, after_support);
-        return false;
-    }
-    // Only map-change counters wait for the commit; the timings above cover every round, as
-    // `SfmStats` documents.
-    stats.filtered_points += filtered;
-    *point3d = rebuilt;
-    if complete {
-        let t_complete = std::time::Instant::now();
-        stats.completed_obs +=
-            complete_tracks(point3d, norm, norm_depth, norm0, norm_depth0, poses, thresh);
-        stats.complete_secs += t_complete.elapsed().as_secs_f64();
-    }
-    report(true, true, after_support);
-    true
-}
-
-/// Report the loop front-end's verdicts when `KORNIA_CALIB_DEBUG` is set.
-///
-/// Diagnostic only: it changes no pose, no point and no statistic. It exists so the front-end is
-/// exercised in a normal build instead of waiting for the pose-graph stage, and so its thresholds
-/// can be inspected on real footage (`[calib] loop:` lines on stderr) before anything consumes
-/// them. The pose-graph stage replaces this call site.
-fn debug_loop_candidates(
-    norm0: &[Vec<(usize, Vec2F64)>],
-    poses: &[Option<Pose3d>],
-    tracks: &[FeatureTrack],
-    cameras: &[PinholeCamera],
-    idcam: &PinholeCamera,
-) {
-    if std::env::var_os("KORNIA_CALIB_DEBUG").is_none() {
-        return;
-    }
-    let candidates = loop_candidates(norm0, tracks, poses, LOCAL_BA_NEIGHBOURS);
-    eprintln!("[calib] loop: {} candidate(s)", candidates.len());
-    for c in &candidates {
-        match verify_loop_pair(c, tracks, cameras, idcam) {
-            Some(v) => eprintln!(
-                "[calib] loop: ({},{}) shared={} support={} parallax={:.1} t_dir=({:.2},{:.2},{:.2}) accepted",
-                v.a,
-                v.b,
-                c.shared,
-                v.support,
-                v.parallax_deg,
-                v.t_a_to_b.translation.x,
-                v.t_a_to_b.translation.y,
-                v.t_a_to_b.translation.z
-            ),
-            None => eprintln!("[calib] loop: ({},{}) shared={} rejected", c.a, c.b, c.shared),
-        }
-    }
-}
-
 /// Bundle-adjust and write the result back into the growing state.
 ///
 /// `free` restricts which cameras may move: `None` frees every registered camera (a global BA),
@@ -939,6 +584,11 @@ fn refine_in_place(
 /// [`ReconstructionConfig::depth_prior_rel_sigma`], re-gauged per
 /// [`ReconstructionConfig::depth_per_keyframe_scale`].
 ///
+/// Views that return to an earlier place close the loop if the tracks link the two passes. If the
+/// map comes out torn there, a pose graph closes it before the final bundle adjustment, unless
+/// that makes the rest of the map fit worse. A place that looks exactly like another one can still
+/// be mistaken for it: keep such links out of `tracks`.
+///
 /// # Returns
 ///
 /// A [`Reconstruction`]: the registered view poses (`T_world_cam`, `None` where a view could not
@@ -999,20 +649,23 @@ pub fn reconstruct(
         obs_depth,
         true,
         true,
+        true,
     )
 }
 
-/// [`reconstruct`], with its two behaviour-defining choices switchable off.
+/// [`reconstruct`], with its three behaviour-defining choices switchable off.
 ///
 /// `growth_ba: false` leaves only the terminal solve — the arrangement this file had before the
 /// local and periodic solves were added. `ranked_seed: false` restricts bootstrap selection to the
 /// single most-shared-tracks pair — the arrangement this file had before the seed was chosen on
-/// geometry. Both exist so
-/// `growth_ba_keeps_the_long_tracks_a_terminal_solve_alone_loses` and
-/// `ranked_bootstrap_registers_more_views_than_the_most_shared_tracks_seed` can measure the two
+/// geometry. `close_loops: false` leaves out the stage in [`loop_closure`]. They exist so
+/// `growth_ba_keeps_the_long_tracks_a_terminal_solve_alone_loses`,
+/// `ranked_bootstrap_registers_more_views_than_the_most_shared_tracks_seed` and
+/// `reconstruct_is_more_accurate_with_the_stage` can measure the two
 /// arms of the same pipeline against each other on one scene, instead of asserting that the current
 /// arm is merely "good enough" — an assertion that would pass on a no-op change. Deliberately NOT
 /// public: a caller has no reason to ask for the worse arm.
+#[allow(clippy::too_many_arguments)]
 fn reconstruct_inner(
     cameras: &[PinholeCamera],
     tags_for_scale: &[TagObservation],
@@ -1021,6 +674,7 @@ fn reconstruct_inner(
     obs_depth: Option<&[Vec<Option<f64>>]>,
     growth_ba: bool,
     ranked_seed: bool,
+    close_loops: bool,
 ) -> Result<Reconstruction, CalibError> {
     let n_cams = cameras.len();
     let idcam = PinholeCamera::IDENTITY;
@@ -1273,24 +927,31 @@ fn reconstruct_inner(
     }
     stats.complete_secs += t_c.elapsed().as_secs_f64();
 
-    // --- Loop closure: link revisited views before the terminal solve. Best-effort, so a rejected
-    // or failed solve leaves the map exactly as the grow loop left it. ---
-    loop_closure_stage(
-        &mut poses,
-        &mut point3d,
-        &mut norm,
-        &mut norm_depth,
-        &norm0,
-        &norm_depth0,
-        tracks,
-        cameras,
-        &idcam,
-        &tcfg,
-        a0,
-        config.max_reprojection_error,
-        config.complete_tracks,
-        &mut stats,
-    );
+    // Repair a loop that drift tore open. Without one the map passes through untouched.
+    if close_loops {
+        let map = LoopMap {
+            poses,
+            point3d,
+            norm,
+            norm_depth,
+        };
+        let context = LoopContext {
+            norm0: &norm0,
+            norm_depth0: &norm_depth0,
+            tracks,
+            cameras,
+            idcam: &idcam,
+            tcfg: &tcfg,
+            a0,
+            config,
+        };
+        LoopMap {
+            poses,
+            point3d,
+            norm,
+            norm_depth,
+        } = loop_closure::close_loops(&map, &context, &mut stats).unwrap_or(map);
+    }
 
     // --- Bundle adjustment: all track points free, the reference camera (a0) fixed to anchor gauge. ---
     // Iterate the triangulated points in TRACK ORDER, not `HashMap` order. Rust's default hasher
@@ -1388,10 +1049,6 @@ fn reconstruct_inner(
     } else {
         None
     };
-
-    // Loop front-end: propose and verify revisits on the finished map. Diagnostic only for now —
-    // the pose-graph stage consumes these edges and replaces this call site.
-    debug_loop_candidates(&norm0, &poses, tracks, cameras, &idcam);
 
     let registered: Vec<bool> = poses.iter().map(|p| p.is_some()).collect();
 
@@ -2606,6 +2263,7 @@ fn global_reproj_rmse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod loop_closure;
     use crate::types::RigCalibration;
 
     fn pinhole(f: f64) -> PinholeCamera {
@@ -2716,78 +2374,6 @@ mod tests {
             }
         }
         (cams, gt, tracks)
-    }
-
-    /// GT poses with the late group rotated and translated: a gauge break of the shape a loop has
-    /// to undo.
-    fn drifted_orbit_poses(gt: &[Pose3d]) -> Vec<Option<Pose3d>> {
-        let (s, c) = (1.5f64.to_radians().sin(), 1.5f64.to_radians().cos());
-        let drift = Mat3F64::from_cols(
-            Vec3F64::new(c, s, 0.0),
-            Vec3F64::new(-s, c, 0.0),
-            Vec3F64::new(0.0, 0.0, 1.0),
-        );
-        let shift = Vec3F64::new(0.02, -0.01, 0.01);
-        let half = gt.len() / 2;
-        let mut poses: Vec<Option<Pose3d>> = Vec::with_capacity(gt.len());
-        for (view, pose) in gt.iter().enumerate() {
-            if view < half {
-                poses.push(Some(*pose));
-            } else {
-                let centre = drift * pose.inverse().translation + shift;
-                let rotation = drift * pose.rotation;
-                let t = rotation * centre;
-                poses.push(Some(Pose3d::new(rotation, Vec3F64::new(-t.x, -t.y, -t.z))));
-            }
-        }
-        poses
-    }
-
-    /// Mean relative-pose error of the verified loop pairs against ground truth: rotation angle
-    /// plus translation-direction error. Uses ground truth, not the solver's own residual.
-    fn loop_pose_error(poses: &[Option<Pose3d>], loops: &[VerifiedLoop], gt: &[Pose3d]) -> f64 {
-        let mut sum = 0.0;
-        let mut n = 0usize;
-        for v in loops {
-            let (Some(pa), Some(pb)) = (poses[v.a], poses[v.b]) else {
-                continue;
-            };
-            let est = Pose3d::between(&pa, &pb);
-            let want = Pose3d::between(&gt[v.a], &gt[v.b]);
-            let m = (est.rotation * want.rotation.transpose()).to_cols_array();
-            let cos = ((m[0] + m[4] + m[8] - 1.0) * 0.5).clamp(-1.0, 1.0);
-            let dir = est
-                .translation
-                .normalize()
-                .dot(want.translation.normalize());
-            sum += cos.acos() + (1.0 - dir).max(0.0);
-            n += 1;
-        }
-        if n == 0 {
-            f64::INFINITY
-        } else {
-            sum / n as f64
-        }
-    }
-
-    /// RMS camera-centre error against ground truth after a rigid Umeyama alignment, so the gauge
-    /// does not matter.
-    fn ate(poses: &[Option<Pose3d>], gt: &[Pose3d]) -> f64 {
-        let est: Vec<Vec3F64> = poses
-            .iter()
-            .map(|p| p.unwrap().inverse().translation)
-            .collect();
-        let want: Vec<Vec3F64> = gt.iter().map(|p| p.inverse().translation).collect();
-        let Ok(align) = kornia_algebra::linalg::rigid::umeyama_f64(&est, &want, None, false) else {
-            return f64::INFINITY;
-        };
-        let mut sum = 0.0;
-        for (p, w) in est.iter().zip(want.iter()) {
-            let moved = align.r * *p + align.t;
-            let d = moved - *w;
-            sum += d.x * d.x + d.y * d.y + d.z * d.z;
-        }
-        (sum / est.len() as f64).sqrt()
     }
 
     #[test]
@@ -3133,350 +2719,6 @@ mod tests {
         let want = expected.translation.normalize();
         assert!(got.dot(want) > 0.99, "translation direction off");
         assert!(verified.parallax_deg > MIN_SEED_PARALLAX_DEG);
-    }
-
-    #[test]
-    fn loop_graph_edges_carry_odometry_between_consecutive_views() {
-        let poses: Vec<Option<Pose3d>> = (0..3)
-            .map(|i| {
-                Some(Pose3d::new(
-                    Mat3F64::IDENTITY,
-                    Vec3F64::new(-(i as f64), 0.0, 0.0),
-                ))
-            })
-            .collect();
-        let node_cams = vec![0, 1, 2];
-        let node_of = HashMap::from([(0, 0), (1, 1), (2, 2)]);
-
-        let (edges, loop_edges) = loop_graph_edges(&node_cams, &node_of, &poses, &[]);
-
-        assert_eq!(loop_edges, 0);
-        assert_eq!(edges.len(), 2);
-        for (k, e) in edges.iter().enumerate() {
-            assert_eq!((e.pose_a, e.pose_b), (k, k + 1));
-            // Camera k sits at x = k with an identity rotation, so k -> k+1 is exactly -1 on x.
-            assert!(
-                (e.t_ab_meas.t.x + 1.0).abs() < 1e-6,
-                "x {}",
-                e.t_ab_meas.t.x
-            );
-            assert_eq!(e.t_ab_meas.t.y, 0.0);
-            assert_eq!(e.t_ab_meas.t.z, 0.0);
-        }
-    }
-
-    #[test]
-    fn loop_graph_edges_rescale_a_unit_loop_translation_to_the_map_baseline() {
-        // Camera centres at x = 0, 1, 2, so the 0 <-> 2 baseline is 2.
-        let poses: Vec<Option<Pose3d>> = (0..3)
-            .map(|i| {
-                Some(Pose3d::new(
-                    Mat3F64::IDENTITY,
-                    Vec3F64::new(-(i as f64), 0.0, 0.0),
-                ))
-            })
-            .collect();
-        let node_cams = vec![0, 1, 2];
-        let node_of = HashMap::from([(0, 0), (1, 1), (2, 2)]);
-        let verified = VerifiedLoop {
-            a: 0,
-            b: 2,
-            // Unit direction only: what the two-view solve can measure on its own.
-            t_a_to_b: Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(1.0, 0.0, 0.0)),
-            support: 0,
-            parallax_deg: 10.0,
-        };
-
-        let (edges, loop_edges) = loop_graph_edges(&node_cams, &node_of, &poses, &[verified]);
-
-        assert_eq!(loop_edges, 1);
-        let loop_edge = edges.last().expect("the loop edge is appended last");
-        assert_eq!(
-            loop_edge.weight, 0.5,
-            "verified loops pull less than the chain"
-        );
-        assert_eq!((loop_edge.pose_a, loop_edge.pose_b), (0, 2));
-        let t = loop_edge.t_ab_meas.t;
-        // The measured direction is +x and the map baseline is 2, so the rescaled edge is +2 on x.
-        assert!((t.x - 2.0).abs() < 1e-5, "loop translation x {}", t.x);
-        assert!(t.y.abs() < 1e-6 && t.z.abs() < 1e-6);
-    }
-
-    #[test]
-    fn loop_graph_edges_chains_across_an_unregistered_hole() {
-        // Camera 2 never registered. The map still relates 1 and 3 (bundle adjustment solved both
-        // against shared points), so the chain must span the hole rather than split the graph into
-        // a component joined only by a loop edge.
-        let poses: Vec<Option<Pose3d>> = (0..5)
-            .map(|i| {
-                Some(Pose3d::new(
-                    Mat3F64::IDENTITY,
-                    Vec3F64::new(-(i as f64), 0.0, 0.0),
-                ))
-            })
-            .collect();
-        let node_cams = vec![0, 1, 3, 4];
-        let node_of = HashMap::from([(0, 0), (1, 1), (3, 2), (4, 3)]);
-
-        let (edges, loop_edges) = loop_graph_edges(&node_cams, &node_of, &poses, &[]);
-
-        assert_eq!(loop_edges, 0);
-        assert_eq!(edges.len(), 3, "the chain spans the hole");
-        assert_eq!((edges[0].pose_a, edges[0].pose_b), (0, 1));
-        assert_eq!((edges[1].pose_a, edges[1].pose_b), (1, 2));
-        assert_eq!((edges[2].pose_a, edges[2].pose_b), (2, 3));
-        assert!(edges.iter().all(|e| e.weight == 1.0));
-    }
-
-    #[test]
-    fn loop_closure_stage_pulls_a_drifted_orbit_back_together() {
-        let (cams, gt, tracks) = orbit_scene(12, 2.0);
-        let (mut norm, mut norm_depth) = normalize_tracks(&cams, &tracks, None);
-        let norm0 = norm.clone();
-        let norm_depth0 = norm_depth.clone();
-        let mut poses = drifted_orbit_poses(&gt);
-        let tcfg = TriangulationConfig::default();
-        // The cloud the grow loop would have produced under the drifted poses.
-        let mut point3d = HashMap::new();
-        triangulate_new(&mut point3d, &norm, &poses, &PinholeCamera::IDENTITY, &tcfg);
-        assert!(!point3d.is_empty(), "the scene must start with a cloud");
-        let candidates = loop_candidates(&norm0, &tracks, &poses, LOCAL_BA_NEIGHBOURS);
-        let loops: Vec<VerifiedLoop> = candidates
-            .iter()
-            .filter_map(|c| verify_loop_pair(c, &tracks, &cams, &PinholeCamera::IDENTITY))
-            .collect();
-        assert!(!loops.is_empty(), "the orbit must have a seam");
-        let before_error = loop_pose_error(&poses, &loops, &gt);
-        let before_ate = ate(&poses, &gt);
-        let start = (
-            poses.clone(),
-            point3d.clone(),
-            norm.clone(),
-            norm_depth.clone(),
-        );
-
-        let changed = loop_closure_stage(
-            &mut poses,
-            &mut point3d,
-            &mut norm,
-            &mut norm_depth,
-            &norm0,
-            &norm_depth0,
-            &tracks,
-            &cams,
-            &PinholeCamera::IDENTITY,
-            &tcfg,
-            0,
-            0.01,
-            true,
-            &mut SfmStats::default(),
-        );
-
-        assert!(
-            changed,
-            "the stage must accept a solve that improves the orbit"
-        );
-        let after_error = loop_pose_error(&poses, &loops, &gt);
-        assert!(
-            after_error < before_error,
-            "seam error against ground truth must drop: {before_error} -> {after_error}"
-        );
-        // Global ATE is reported, not asserted: the pre-#1507 edge weights make the solve split the
-        // error between the two ends instead of moving only the drifted one.
-        eprintln!(
-            "seam error {before_error:.4} -> {after_error:.4}; ATE {:.5} -> {:.5}",
-            before_ate,
-            ate(&poses, &gt)
-        );
-
-        // Same starting state, same result: the stage must not depend on hash iteration.
-        let (mut poses2, mut point3d2, mut norm2, mut norm_depth2) = start;
-        loop_closure_stage(
-            &mut poses2,
-            &mut point3d2,
-            &mut norm2,
-            &mut norm_depth2,
-            &norm0,
-            &norm_depth0,
-            &tracks,
-            &cams,
-            &PinholeCamera::IDENTITY,
-            &tcfg,
-            0,
-            0.01,
-            true,
-            &mut SfmStats::default(),
-        );
-        assert_eq!(poses, poses2, "deterministic poses");
-        assert_eq!(norm, norm2, "deterministic observations");
-        assert_eq!(norm_depth, norm_depth2, "deterministic depths");
-        let cloud = |m: &HashMap<usize, Vec3F64>| {
-            let mut v: Vec<(usize, [u64; 3])> = m
-                .iter()
-                .map(|(k, p)| (*k, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]))
-                .collect();
-            v.sort_unstable();
-            v
-        };
-        assert_eq!(cloud(&point3d), cloud(&point3d2), "deterministic cloud");
-    }
-
-    #[test]
-    fn loop_closure_stage_keeps_the_cloud_when_triangulation_is_empty() {
-        let (cams, gt, tracks) = orbit_scene(12, 2.0);
-        let (mut norm, mut norm_depth) = normalize_tracks(&cams, &tracks, None);
-        let norm0 = norm.clone();
-        let norm_depth0 = norm_depth.clone();
-        let mut poses = drifted_orbit_poses(&gt);
-        let before = poses.clone();
-        let seed = HashMap::from([(0usize, Vec3F64::new(0.0, 0.0, 1.0))]);
-        let mut point3d = seed.clone();
-        // Impossible parallax floor: verification still runs, but no track can re-triangulate.
-        let tcfg = TriangulationConfig {
-            min_parallax_deg: 180.0,
-            ..TriangulationConfig::default()
-        };
-
-        let changed = loop_closure_stage(
-            &mut poses,
-            &mut point3d,
-            &mut norm,
-            &mut norm_depth,
-            &norm0,
-            &norm_depth0,
-            &tracks,
-            &cams,
-            &PinholeCamera::IDENTITY,
-            &tcfg,
-            0,
-            0.01,
-            false,
-            &mut SfmStats::default(),
-        );
-
-        assert!(!changed, "an empty rebuild must be rejected");
-        assert_eq!(poses, before, "poses must be restored");
-        assert_eq!(point3d, seed, "the original cloud must survive");
-    }
-
-    #[test]
-    fn loop_closure_stage_keeps_the_cloud_when_filtering_removes_everything() {
-        let (cams, gt, tracks) = orbit_scene(12, 2.0);
-        let (mut norm, mut norm_depth) = normalize_tracks(&cams, &tracks, None);
-        let norm0 = norm.clone();
-        let norm_depth0 = norm_depth.clone();
-        let norm_before = norm.clone();
-        let depth_before = norm_depth.clone();
-        let mut poses = drifted_orbit_poses(&gt);
-        let before = poses.clone();
-        let seed = HashMap::from([(0usize, Vec3F64::new(0.0, 0.0, 1.0))]);
-        let mut point3d = seed.clone();
-        // Triangulation uses the default config, so the rebuilt cloud is non-empty. The filter
-        // threshold is essentially zero, so `filter_points` removes every point and the stage must
-        // roll back the cloud, the poses and the observations it pruned.
-        let tcfg = TriangulationConfig::default();
-
-        let changed = loop_closure_stage(
-            &mut poses,
-            &mut point3d,
-            &mut norm,
-            &mut norm_depth,
-            &norm0,
-            &norm_depth0,
-            &tracks,
-            &cams,
-            &PinholeCamera::IDENTITY,
-            &tcfg,
-            0,
-            1e-12,
-            false,
-            &mut SfmStats::default(),
-        );
-
-        assert!(!changed, "a fully filtered rebuild must be rejected");
-        assert_eq!(poses, before, "poses must be restored");
-        assert_eq!(point3d, seed, "the original cloud must survive");
-        assert_eq!(norm, norm_before, "observations must be restored");
-        assert_eq!(norm_depth, depth_before, "depths must be restored");
-    }
-
-    #[test]
-    fn loop_closure_stage_leaves_a_consistent_orbit_untouched() {
-        // Ground-truth poses and the cloud they triangulate: the map already satisfies the loop, so
-        // the frontier is below the numerical floor and the stage must not nudge it for a RANSAC
-        // estimate.
-        let (cams, gt, tracks) = orbit_scene(12, 2.0);
-        let (mut norm, mut norm_depth) = normalize_tracks(&cams, &tracks, None);
-        let norm0 = norm.clone();
-        let norm_depth0 = norm_depth.clone();
-        let mut poses: Vec<Option<Pose3d>> = gt.iter().map(|p| Some(*p)).collect();
-        let before = poses.clone();
-        let tcfg = TriangulationConfig::default();
-        let mut point3d = HashMap::new();
-        triangulate_new(&mut point3d, &norm, &poses, &PinholeCamera::IDENTITY, &tcfg);
-        assert!(!point3d.is_empty());
-        let seed = point3d.clone();
-
-        let changed = loop_closure_stage(
-            &mut poses,
-            &mut point3d,
-            &mut norm,
-            &mut norm_depth,
-            &norm0,
-            &norm_depth0,
-            &tracks,
-            &cams,
-            &PinholeCamera::IDENTITY,
-            &tcfg,
-            0,
-            0.01,
-            false,
-            &mut SfmStats::default(),
-        );
-
-        assert!(!changed, "a consistent map must not be nudged");
-        assert_eq!(poses, before, "poses must be untouched");
-        assert_eq!(point3d, seed, "the cloud must be untouched");
-    }
-
-    #[test]
-    fn loop_closure_stage_leaves_a_forward_walk_untouched() {
-        let (cams, _, tracks) = walkthrough(24, 120, 0.4);
-        let (mut norm, mut norm_depth) = normalize_tracks(&cams, &tracks, None);
-        let norm0 = norm.clone();
-        let norm_depth0 = norm_depth.clone();
-        let seed = HashMap::from([(0usize, Vec3F64::new(0.0, 0.0, 1.0))]);
-        let mut point3d = seed.clone();
-        let mut poses: Vec<Option<Pose3d>> = (0..24).map(|_| Some(Pose3d::IDENTITY)).collect();
-        let before = poses.clone();
-        assert!(
-            loop_candidates(&norm, &tracks, &before, LOCAL_BA_NEIGHBOURS).is_empty(),
-            "a forward walk has no gap-bridging pair"
-        );
-
-        let changed = loop_closure_stage(
-            &mut poses,
-            &mut point3d,
-            &mut norm,
-            &mut norm_depth,
-            &norm0,
-            &norm_depth0,
-            &tracks,
-            &cams,
-            &PinholeCamera::IDENTITY,
-            &TriangulationConfig::default(),
-            0,
-            0.01,
-            true,
-            &mut SfmStats::default(),
-        );
-
-        assert!(!changed, "a forward walk has no loop to close");
-        assert_eq!(poses, before, "poses must be untouched");
-        assert_eq!(
-            point3d, seed,
-            "the cloud must be untouched, values included"
-        );
     }
 
     #[test]
@@ -5218,10 +4460,10 @@ mod tests {
             ..ReconstructionConfig::new(0.0)
         };
 
-        let with =
-            reconstruct_inner(&cams, &[], &tracks, &config, None, true, true).expect("with BA");
-        let without =
-            reconstruct_inner(&cams, &[], &tracks, &config, None, false, true).expect("without BA");
+        let with = reconstruct_inner(&cams, &[], &tracks, &config, None, true, true, true)
+            .expect("with BA");
+        let without = reconstruct_inner(&cams, &[], &tracks, &config, None, false, true, true)
+            .expect("without BA");
 
         let reg = |r: &Reconstruction| r.views.iter().filter(|v| v.is_some()).count();
         let span_with = map_spans(&with);
@@ -5317,7 +4559,8 @@ mod tests {
             max_iterations: 20,
             ..ReconstructionConfig::new(0.0)
         };
-        let r = reconstruct_inner(&cams, &[], &tracks, &config, None, true, true).expect("recon");
+        let r =
+            reconstruct_inner(&cams, &[], &tracks, &config, None, true, true, true).expect("recon");
         let registered = r.views.iter().filter(|v| v.is_some()).count();
 
         let med_rot = median_relative_rotation_error_deg(&r.views, &gt);
@@ -5470,7 +4713,7 @@ mod tests {
                 sparse_reduced_system: sparse,
                 ..ReconstructionConfig::new(0.0)
             };
-            reconstruct_inner(&cams, &[], &tracks, &config, None, true, true).expect("recon")
+            reconstruct_inner(&cams, &[], &tracks, &config, None, true, true, true).expect("recon")
         };
         let (sp, de) = (solve(true), solve(false));
 
@@ -5668,11 +4911,11 @@ mod tests {
 
         let registered = |r: &Reconstruction| r.views.iter().filter(|p| p.is_some()).count();
 
-        let ranked = reconstruct_inner(&cams, &[], &tracks, &config, None, true, true)
+        let ranked = reconstruct_inner(&cams, &[], &tracks, &config, None, true, true, true)
             .expect("ranked seed selection must reconstruct");
         // The argmax arm is allowed to fail outright — a seed that triangulates nothing is exactly
         // the failure under test — so an error counts as zero views rather than aborting the test.
-        let argmax = reconstruct_inner(&cams, &[], &tracks, &config, None, true, false);
+        let argmax = reconstruct_inner(&cams, &[], &tracks, &config, None, true, false, true);
         let n_ranked = registered(&ranked);
         let n_argmax = argmax.as_ref().map(registered).unwrap_or(0);
 

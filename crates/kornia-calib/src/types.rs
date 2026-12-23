@@ -182,7 +182,7 @@ pub struct ReconstructionConfig {
     /// three cameras in — so without this a sighting rejected against an early, raw PnP pose is
     /// gone for the rest of the run even after the solve that would have vindicated it, and track
     /// length erodes monotonically over a long capture. Costs one retained copy of the original
-    /// observations.
+    /// observations. Closing a loop that drift tore open re-admits sightings even when this is off.
     pub complete_tracks: bool,
     /// Called after each view is registered, as `(registered_so_far, total_views)`. `None` by
     /// default.
