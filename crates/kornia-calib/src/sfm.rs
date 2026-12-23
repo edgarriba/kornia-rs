@@ -28,7 +28,7 @@ use kornia_3d::pose::{
     triangulate_matched_points, Pose3d, RansacParams as TvRp, TriangulationConfig,
 };
 use kornia_3d::ransac::RobustKernelKind;
-use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec2F64, Vec3AF32, Vec3F64, SE3F32, SO3F32};
+use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec2F64, Vec3AF32, Vec3F64, SE3F64};
 
 use crate::error::CalibError;
 use crate::types::SfmStats;
@@ -510,27 +510,6 @@ fn loop_accepts(solve: &TwoViewSolve) -> bool {
     solve.inlier_parallax_deg >= MIN_SEED_PARALLAX_DEG
 }
 
-/// `Pose3d` (f64) → the solver's `SE3F32` edge measurement.
-///
-/// The solver works in f32 (`#1478` moves it to f64); the conversion is explicit here so the
-/// rounding happens once, at the edge, and never inside the graph.
-fn pose_to_se3(pose: &Pose3d) -> SE3F32 {
-    let m = pose.rotation.to_cols_array();
-    let rotation = SO3F32::from_matrix(&Mat3AF32::from_cols(
-        Vec3AF32::new(m[0] as f32, m[1] as f32, m[2] as f32),
-        Vec3AF32::new(m[3] as f32, m[4] as f32, m[5] as f32),
-        Vec3AF32::new(m[6] as f32, m[7] as f32, m[8] as f32),
-    ));
-    SE3F32::new(
-        rotation,
-        Vec3AF32::new(
-            pose.translation.x as f32,
-            pose.translation.y as f32,
-            pose.translation.z as f32,
-        ),
-    )
-}
-
 /// Build the pose graph for one solve.
 ///
 /// Two kinds of edge, both measured in the *current* map's scale:
@@ -567,7 +546,7 @@ fn loop_graph_edges(
         edges.push(PgoEdge {
             pose_a: node,
             pose_b: node + 1,
-            t_ab_meas: pose_to_se3(&Pose3d::between(&ta, &tb)),
+            t_ab_meas: Pose3d::between(&ta, &tb).to_se3().unwrap_or(SE3F64::IDENTITY),
             weight: 1.0,
         });
     }
@@ -592,7 +571,7 @@ fn loop_graph_edges(
         edges.push(PgoEdge {
             pose_a: na,
             pose_b: nb,
-            t_ab_meas: pose_to_se3(&measured),
+            t_ab_meas: measured.to_se3().unwrap_or(SE3F64::IDENTITY),
             // Half the odometry weight: the constraint is a RANSAC-verified measurement between
             // two drifted ends, not a propagated one. Cost scales with weight squared, so this is
             // a quarter of the chain's pull, which is the intent.
