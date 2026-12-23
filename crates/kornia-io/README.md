@@ -13,6 +13,7 @@
 ## 🔑 Key Features
 
 *   **BMP reads:** `bmp::read_image_bmp_rgb8` and `functional::read_image_any_rgb8` read uncompressed Windows 24-bit and indexed 8-bit BMP files as RGB8. This Rust API is not exposed through the Python or C++ bindings.
+*   **OpenEXR reads:** `exr::read_image_exr_rgb32f` loads floating-point RGB pixels, preserving HDR sample values. DWAA/DWAB compression, deep data and subsampled channels are not supported. UINT samples above 2^24 are rounded. The output takes 12 bytes per declared pixel, so a small untrusted file can request up to about 12 GiB. This Rust API is not exposed through the Python or C++ bindings.
 *   **Image I/O:** Read and write support for JPEG, PNG, and TIFF formats.
 *   **In-memory encode + decode:** Symmetric `encode_image_{jpeg,png}_*` ↔ `decode_image_{jpeg,png}_*` for round-tripping pixels through `Vec<u8>` without touching disk — including lossless PNG-16 (`encode_image_png_gray16`) for depth maps.
 *   **TurboJPEG Support:** Optional integration with `turbojpeg` for high-performance JPEG encoding and decoding.
@@ -76,6 +77,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 For grayscale GStreamer streams, use `StreamCapture::grab_gray8()` to read
 `GRAY8` frames as `Image<u8, 1>`. For video files, configure `VideoReader` with
 `ImageFormat::Mono8` and call `VideoReader::grab_gray8()`.
+
+File readers use a bounded five-frame appsink queue with backpressure and decode
+without clock pacing by default. Call `reader.set_max_buffers(n)?` with a positive
+frame count before starting to override the queue bound. Call
+`reader.set_realtime(true)?` while stopped for clock-paced playback.
+Keep grabbing until `Grab::Eos`. Waiting on `is_eos()` alone can stall when
+the decoder fills a non-dropping queue. RTSP/V4L2 camera pipelines retain only the newest queued frame.
+`try_grab_rgb8()` and `try_grab_gray8()` return `Grab::Frame { image, pts }`;
+`pts: Option<Duration>` belongs to the returned buffer, unlike pipeline position.
+PTS may be absent or jump backwards after a seek/reset. Negotiated FPS is `None`
+until caps are available and after the pipeline closes, and zero for an unknown/variable rate. File-reader seeks
+retain the selected playback rate and require `SeekFlags::FLUSH`; non-flushing requests return an error without discarding
+queued frames or changing EOS, avoiding a wait for the calling consumer. Legacy
+`grab_rgb8()`/`grab_gray8()` still return only the image.
+
+Custom `StreamCapture` pipelines keep explicit nonzero `max-buffers`, `drop`, and
+`sync` settings; a zero/unlimited buffer count is replaced with five. Queue bounds
+limit queued samples, not images retained by the caller. Samples queued before
+pausing remain pullable; resuming playback does not discard the queue.
 
 ## 🧩 Modules
 

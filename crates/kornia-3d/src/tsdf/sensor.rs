@@ -12,7 +12,8 @@ use crate::pose::Pose3d;
 /// Largest image side: pixel coordinates stay exact in `f32`.
 const MAX_SIDE: usize = 1 << 24;
 /// Largest pixel count: pixel indices and counts are `u32` and stay below
-/// `2^31` (stricter than the depth module's `2^32`).
+/// `2^31` (stricter than the depth module's `2^32`), so the device's `w * h`
+/// and grid-stride loops never wrap.
 const MAX_PIXELS: u64 = (u32::MAX / 2) as u64;
 
 /// Rejects sizes whose pixel coordinates or indices would not be exact.
@@ -35,7 +36,7 @@ pub(crate) fn check_image_size(size: ImageSize) -> Result<(), TsdfError> {
 /// `f32` pinhole constants of an undistorted camera: the depth module's
 /// rule ([`Intrinsics32`]) plus positive focal lengths, which the TSDF
 /// projection needs.
-fn pinhole_constants(camera: &PinholeCamera) -> Result<Intrinsics32, TsdfError> {
+pub(crate) fn pinhole_constants(camera: &PinholeCamera) -> Result<Intrinsics32, TsdfError> {
     let (fx, fy, cx, cy) = (camera.fx, camera.fy, camera.cx, camera.cy);
     let bad = TsdfError::InvalidIntrinsics { fx, fy, cx, cy };
     // NaN-false
@@ -128,6 +129,7 @@ impl PinholeSensor {
             inv_fx: k.inv_fx,
             inv_fy: k.inv_fy,
             width: self.size.width as u32,
+            height: self.size.height as u32,
             width_f: self.size.width as f32,
             height_f: self.size.height as f32,
             mpu,
@@ -145,6 +147,25 @@ pub enum DepthRef<'a> {
     /// Floating point, non-finite or `<= 0` = missing.
     F32(&'a DepthImage<f32>),
 }
+
+/// Evaluates `$body` with `$d` bound to the depth samples of a
+/// [`DepthRef`] (`&[u16]` or `&[f32]`). Not a closure: `?` and `return` in
+/// `$body` leave the enclosing function.
+macro_rules! with_depth {
+    ($depth:expr, |$d:ident| $body:expr) => {
+        match $depth {
+            $crate::tsdf::DepthRef::U16(x) => {
+                let $d = x.image().as_slice();
+                $body
+            }
+            $crate::tsdf::DepthRef::F32(x) => {
+                let $d = x.image().as_slice();
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_depth;
 
 impl<'a> From<&'a DepthImage<u16>> for DepthRef<'a> {
     fn from(d: &'a DepthImage<u16>) -> Self {

@@ -1,13 +1,82 @@
-#![allow(clippy::op_ref)]
+use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64};
+use nalgebra::{Matrix3, Vector3};
 
-use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
-use nalgebra::{DMatrix, DVector, Vector4};
+use super::PnPResult;
+
+/// Whether every component of `v` is finite.
+#[inline]
+pub(crate) fn vec3_is_finite(v: Vec3AF32) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Whether both components of `v` are finite.
+#[inline]
+pub(crate) fn vec2_is_finite(v: Vec2F32) -> bool {
+    v.x.is_finite() && v.y.is_finite()
+}
+
+/// The map from a pixel to its unit ray, `normalize(K⁻¹ [u, v, 1])`, from
+/// `fx`, `fy`, `cx` and `cy` (skew is ignored).
+#[inline]
+pub(super) fn pixel_to_bearing(k: &Mat3AF32) -> impl Fn(Vec2F32) -> Vec3F64 {
+    let fx = f64::from(k.x_axis().x);
+    let fy = f64::from(k.y_axis().y);
+    let cx = f64::from(k.z_axis().x);
+    let cy = f64::from(k.z_axis().y);
+    move |uv| {
+        Vec3F64::new(
+            (f64::from(uv.x) - cx) / fx,
+            (f64::from(uv.y) - cy) / fy,
+            1.0,
+        )
+        .normalize()
+    }
+}
+
+/// Columns of an orthonormal frame with the unit vector `e1` as its first axis
+/// and its third along `normal` (perpendicular to `e1`).
+#[inline]
+pub(super) fn orthonormal_frame(e1: Vec3F64, normal: Vec3F64) -> Mat3F64 {
+    let e3 = normal.normalize();
+    Mat3F64::from_cols(e1, e3.cross(e1), e3)
+}
+
+/// The pose of a minimal solver in `f32`, with a zero `rvec`, or `None` when it
+/// is not finite.
+#[inline]
+pub(super) fn minimal_pose(r: Mat3F64, t: Vec3F64) -> Option<PnPResult> {
+    // Checked after the f32 cast, which overflows a translation past f32::MAX.
+    let translation = Vec3AF32::new(t.x as f32, t.y as f32, t.z as f32);
+    (r.is_finite() && vec3_is_finite(translation)).then(|| PnPResult {
+        rotation: Mat3AF32::from_cols_array(&r.to_cols_array().map(|v| v as f32)),
+        translation,
+        rvec: Vec3AF32::ZERO,
+        reproj_rmse: None,
+        num_iterations: None,
+        converged: Some(true),
+    })
+}
 
 /// Compute the centroid of a set of points.
 pub(crate) fn compute_centroid(pts: &[Vec3AF32]) -> Vec3AF32 {
     let n = pts.len() as f32;
     let sum = pts.iter().copied().fold(Vec3AF32::ZERO, |acc, p| acc + p);
     sum / n
+}
+
+/// The centroid of `points` and their covariance about it, in `f64`: in `f32` the centroid of 500
+/// points 1 km from the origin is off by 0.6 mm.
+pub(super) fn centroid_and_covariance(points: &[Vec3AF32]) -> (Vec3F64, Matrix3<f64>) {
+    let n = points.len() as f64;
+    let sum = points
+        .iter()
+        .fold(Vec3F64::ZERO, |sum, &p| sum + Vec3F64::from(p));
+    let centroid = sum / n;
+    let scatter = points.iter().fold(Matrix3::zeros(), |scatter, &p| {
+        let d = Vector3::from(Vec3F64::from(p) - centroid);
+        scatter + d * d.transpose()
+    });
+    (centroid, scatter / n)
 }
 
 /// Construct compact intrinsics vectors used for fast projection.
@@ -44,55 +113,6 @@ pub(crate) fn project_sq_error(
     Some(du.mul_add(du, dv * dv))
 }
 
-pub(crate) fn gauss_newton(beta_init: [f32; 4], null4: &DMatrix<f32>, rho: &[f32; 6]) -> [f32; 4] {
-    const PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
-
-    let mut bet = Vector4::from_column_slice(&beta_init);
-
-    for _ in 0..6 {
-        let mut f_vec = DVector::<f32>::zeros(6);
-        let mut j_mat = DMatrix::<f32>::zeros(6, 4);
-
-        for (r, (i, j)) in PAIRS.iter().enumerate() {
-            // Vi = (null4 block rows 3*i..3*i+3) * bet
-            let block_i = null4.view((*i * 3, 0), (3, 4));
-            let block_j = null4.view((*j * 3, 0), (3, 4));
-
-            let vi = &block_i * &bet; // 3×1 nalgebra vec
-            let vj = &block_j * &bet;
-
-            let diff_vec = Vec3AF32::new(vi[0] - vj[0], vi[1] - vj[1], vi[2] - vj[2]);
-
-            f_vec[r] = diff_vec.dot(diff_vec) - rho[r];
-
-            for k in 0..4 {
-                let vi_k = block_i.column(k);
-                let vj_k = block_j.column(k);
-                let col_diff =
-                    Vec3AF32::new(vi_k[0] - vj_k[0], vi_k[1] - vj_k[1], vi_k[2] - vj_k[2]);
-                let deriv = col_diff.dot(diff_vec) * 2.0;
-                j_mat[(r, k)] = deriv;
-            }
-        }
-
-        let jt = j_mat.transpose();
-        let a = &jt * &j_mat + DMatrix::<f32>::identity(4, 4) * 1e-9;
-        let b = &jt * f_vec;
-
-        if let Some(delta) = a.lu().solve(&b) {
-            let norm_val = delta.norm();
-            bet -= &delta;
-            if norm_val < 1e-8 {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-
-    [bet[0], bet[1], bet[2], bet[3]]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,21 +126,5 @@ mod tests {
         ];
         let c = compute_centroid(&pts);
         assert_eq!(c, Vec3AF32::new(4.0, 5.0, 6.0));
-    }
-}
-
-// TODO: redo this test
-#[cfg(test)]
-mod gauss_newton_tests {
-    use super::*;
-
-    #[test]
-    fn test_gauss_newton() {
-        let beta_init = [1.0, 2.0, 3.0, 4.0];
-        let null4 = DMatrix::<f32>::zeros(12, 4);
-        let rho = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-
-        let result = gauss_newton(beta_init, &null4, &rho);
-        assert_eq!(result, [1.0, 2.0, 3.0, 4.0]);
     }
 }

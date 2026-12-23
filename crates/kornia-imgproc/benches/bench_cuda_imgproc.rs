@@ -2,8 +2,8 @@
 //!
 //! Covers resize (f32, u8), warp (affine, perspective, u8), remap (f32, u8),
 //! filters (Gaussian blur, Sobel), morphology (erode, dilate), and color
-//! conversion at 1920×1080 and 3840×2160, comparing GPU round-trip timing
-//! against the kornia CPU baseline.
+//! conversion at 1920×1080 and 3840×2160, and `pyrup_u8`, comparing GPU
+//! round-trip timing against the kornia CPU baseline.
 //!
 //! # Timing methodology
 //!
@@ -23,8 +23,10 @@
 
 use std::{any::Any, sync::Arc, time::Instant};
 
-use cudarc::driver::{sys::CUevent_flags, CudaContext, CudaSlice, CudaStream, DeviceRepr};
-use kornia_image::{Image, ImageSize};
+use cudarc::driver::{
+    sys::CUevent_flags, CudaContext, CudaSlice, CudaStream, DeviceRepr, ValidAsZeroBits,
+};
+use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::{
     color::{
         bgr_from_rgb, gray_from_rgb, gray_from_rgb_u8 as cpu_gray_from_rgb_u8, hls_from_rgb,
@@ -68,8 +70,11 @@ use kornia_imgproc::{
     },
 };
 
-use kornia_imgproc::cuda::filter::{launch_integral_image_cuda, launch_laplacian_u8_cuda};
-use kornia_imgproc::filter::{integral_image_u8, laplacian_u8};
+use kornia_imgproc::cuda::filter::{
+    launch_integral_image_cuda, launch_integral_image_u8_cuda, launch_laplacian_u8_cuda,
+};
+use kornia_imgproc::filter::{integral_image_f32, integral_image_u8, laplacian_u8};
+use kornia_imgproc::{cuda::pyramid::launch_pyrup_u8, pyramid::pyrup_u8};
 
 const WARMUP: u32 = 30;
 const ITERS: u32 = 100;
@@ -224,11 +229,11 @@ fn cpu_warp_affine_u8_ms(w: u32, h: u32, m: &[f32; 6]) -> f64 {
     )
     .expect("dst");
     for _ in 0..5 {
-        warp_affine_u8(&src, &mut dst, m).expect("warmup");
+        warp_affine_u8(&src, &mut dst, m, InterpolationMode::Bilinear).expect("warmup");
     }
     let t = Instant::now();
     for _ in 0..ITERS {
-        warp_affine_u8(&src, &mut dst, m).expect("warp_affine_u8");
+        warp_affine_u8(&src, &mut dst, m, InterpolationMode::Bilinear).expect("warp_affine_u8");
         std::hint::black_box(dst.as_slice());
     }
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
@@ -283,11 +288,12 @@ fn cpu_warp_perspective_u8_ms(w: u32, h: u32, hmat: &[f32; 9]) -> f64 {
     )
     .expect("dst");
     for _ in 0..5 {
-        warp_perspective_u8(&src, &mut dst, hmat).expect("warmup");
+        warp_perspective_u8(&src, &mut dst, hmat, InterpolationMode::Bilinear).expect("warmup");
     }
     let t = Instant::now();
     for _ in 0..ITERS {
-        warp_perspective_u8(&src, &mut dst, hmat).expect("warp_perspective_u8");
+        warp_perspective_u8(&src, &mut dst, hmat, InterpolationMode::Bilinear)
+            .expect("warp_perspective_u8");
         std::hint::black_box(dst.as_slice());
     }
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
@@ -370,6 +376,8 @@ fn cpu_gaussian_blur_ms(w: u32, h: u32) -> f64 {
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
 }
 
+/// Milliseconds per CPU `gaussian_blur_u8` call, 3x3 at sigma 0.85 on RGB:
+/// the binomial path, the one the GPU row beside it launches.
 fn cpu_gaussian_blur_u8_ms(w: u32, h: u32) -> f64 {
     let n = w as usize * h as usize * NC;
     let src = Image::<u8, 3>::new(
@@ -389,11 +397,11 @@ fn cpu_gaussian_blur_u8_ms(w: u32, h: u32) -> f64 {
     )
     .expect("dst");
     for _ in 0..5 {
-        gaussian_blur_u8(&src, &mut dst, (3, 3), (1.0, 1.0)).expect("warmup");
+        gaussian_blur_u8(&src, &mut dst, (3, 3), (0.85, 0.85)).expect("warmup");
     }
     let t = Instant::now();
     for _ in 0..ITERS {
-        gaussian_blur_u8(&src, &mut dst, (3, 3), (1.0, 1.0)).expect("gaussian_blur_u8");
+        gaussian_blur_u8(&src, &mut dst, (3, 3), (0.85, 0.85)).expect("gaussian_blur_u8");
         std::hint::black_box(dst.as_slice());
     }
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
@@ -546,33 +554,104 @@ fn cpu_laplacian_ms(w: u32, h: u32) -> f64 {
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
 }
 
-fn cpu_integral_ms(w: u32, h: u32) -> f64 {
-    let n = w as usize * h as usize;
-    let src = Image::<u8, 1>::new(
+/// CPU `pyrup_u8` on a `w`×`h` source (output `2w`×`2h`).
+fn cpu_pyrup_u8_ms<const C: usize>(w: u32, h: u32) -> f64 {
+    let size = ImageSize {
+        width: w as usize,
+        height: h as usize,
+    };
+    let n = size.width * size.height * C;
+    let src = Image::<u8, C>::new(size, (0..n).map(|i| (i % 256) as u8).collect()).expect("src");
+    let mut dst = Image::<u8, C>::from_size_val(
         ImageSize {
-            width: w as usize,
-            height: h as usize,
+            width: 2 * size.width,
+            height: 2 * size.height,
         },
-        (0..n).map(|i| (i % 256) as u8).collect(),
-    )
-    .expect("src");
-    let mut dst = Image::<f32, 1>::from_size_val(
-        ImageSize {
-            width: w as usize,
-            height: h as usize,
-        },
-        0.0,
+        0,
     )
     .expect("dst");
     for _ in 0..5 {
-        integral_image_u8(&src, &mut dst).expect("warmup");
+        pyrup_u8(&src, &mut dst).expect("warmup");
     }
     let t = Instant::now();
     for _ in 0..ITERS {
-        integral_image_u8(&src, &mut dst).expect("integral");
+        pyrup_u8(&src, &mut dst).expect("pyrup_u8");
         std::hint::black_box(dst.as_slice());
     }
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
+}
+
+/// CPU time of `integral` on a 1-channel `w`×`h` image of `pixel(index)`.
+fn cpu_integral_ms<S: Clone, D: Clone + Default>(
+    w: u32,
+    h: u32,
+    pixel: impl Fn(usize) -> S,
+    integral: impl Fn(&Image<S, 1>, &mut Image<D, 1>) -> Result<(), ImageError>,
+) -> f64 {
+    let size = ImageSize {
+        width: w as usize,
+        height: h as usize,
+    };
+    let n = size.width * size.height;
+    let src = Image::<S, 1>::new(size, (0..n).map(pixel).collect()).expect("src");
+    let mut dst = Image::<D, 1>::from_size_val(size, D::default()).expect("dst");
+    for _ in 0..5 {
+        integral(&src, &mut dst).expect("warmup");
+    }
+    let t = Instant::now();
+    for _ in 0..ITERS {
+        integral(&src, &mut dst).expect("integral");
+        std::hint::black_box(dst.as_slice());
+    }
+    t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
+}
+
+/// [`bench_segments`] for an integral launcher, which takes images.
+fn integral_segments<S, D>(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    src: &Image<S, 1>,
+    launch: impl Fn(&Image<S, 1>, &mut Image<D, 1>, &Arc<CudaStream>) -> Result<(), ImageError>,
+) -> SegmentTimes
+where
+    S: DeviceRepr + ValidAsZeroBits + Clone + Default + 'static,
+    D: DeviceRepr + ValidAsZeroBits + Clone + Default + 'static,
+{
+    let ev: [_; 4] = std::array::from_fn(|_| {
+        ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))
+            .expect("create timing event")
+    });
+    let mut dst = Image::<D, 1>::from_size_val(src.size(), D::default()).expect("dst");
+    let mut src_dev = src.to_cuda(stream).expect("H→D src");
+    let mut dst_dev = dst.to_cuda(stream).expect("H→D dst");
+    for _ in 0..WARMUP {
+        launch(&src_dev, &mut dst_dev, stream).expect("warmup");
+        stream.synchronize().expect("warmup sync");
+    }
+    let mut sums = [0.0_f64; 3];
+    for _ in 0..ITERS {
+        ev[0].record(stream).expect("record");
+        stream
+            .memcpy_htod(src.as_slice(), src_dev.0.as_cudaslice_mut().expect("src"))
+            .expect("H→D");
+        ev[1].record(stream).expect("record");
+        launch(&src_dev, &mut dst_dev, stream).expect("integral");
+        ev[2].record(stream).expect("record");
+        stream
+            .memcpy_dtoh(dst_dev.0.as_cudaslice().expect("dst"), dst.as_slice_mut())
+            .expect("D→H");
+        ev[3].record(stream).expect("record");
+        stream.synchronize().expect("sync");
+        for (sum, pair) in sums.iter_mut().zip(ev.windows(2)) {
+            *sum += pair[0].elapsed_ms(&pair[1]).expect("elapsed") as f64;
+        }
+    }
+    let [h2d_ms, kernel_ms, d2h_ms] = sums.map(|sum| sum / ITERS as f64);
+    SegmentTimes {
+        h2d_ms,
+        kernel_ms,
+        d2h_ms,
+    }
 }
 
 fn cpu_gray_from_rgb_ms(w: u32, h: u32) -> f64 {
@@ -1341,59 +1420,25 @@ fn main() {
             &seg_laplacian,
         );
 
-        let cpu_integral = cpu_integral_ms(sw, sh);
-        let mut dst_f32 = Image::<f32, 1>::from_size_val(
-            ImageSize {
-                width: sw as usize,
-                height: sh as usize,
-            },
-            0.0,
-        )
-        .unwrap();
-        let mut dst_dev_f32 = dst_f32.to_cuda(&stream).unwrap();
-
-        for _ in 0..WARMUP {
-            launch_integral_image_cuda(&src_dev_u8, &mut dst_dev_f32, &stream).unwrap();
-            stream.synchronize().unwrap();
+        for (name, cpu_ms, seg) in [
+            (
+                "integral (u8)",
+                cpu_integral_ms(sw, sh, |i| (i % 256) as u8, integral_image_u8),
+                integral_segments(&ctx, &stream, &src_u8, launch_integral_image_u8_cuda),
+            ),
+            (
+                "integral (f32)",
+                cpu_integral_ms(sw, sh, |i| (i % 256) as f32, integral_image_f32),
+                integral_segments(
+                    &ctx,
+                    &stream,
+                    &Image::<f32, 1>::from_size_val(src_u8.size(), 0.0).unwrap(),
+                    launch_integral_image_cuda,
+                ),
+            ),
+        ] {
+            print_row(name, "-", &format!("{sw}×{sh}"), cpu_ms, &seg);
         }
-
-        let mut h2d_sum = 0.0_f64;
-        let mut k_sum = 0.0_f64;
-        let mut d2h_sum = 0.0_f64;
-        for _ in 0..ITERS {
-            ev0.record(&stream).unwrap();
-            stream
-                .memcpy_htod(src_u8.as_slice(), src_dev_u8.0.as_cudaslice_mut().unwrap())
-                .unwrap();
-            ev1.record(&stream).unwrap();
-            launch_integral_image_cuda(&src_dev_u8, &mut dst_dev_f32, &stream).unwrap();
-            ev2.record(&stream).unwrap();
-            stream
-                .memcpy_dtoh(
-                    dst_dev_f32.0.as_cudaslice().unwrap(),
-                    dst_f32.as_slice_mut(),
-                )
-                .unwrap();
-            ev3.record(&stream).unwrap();
-            stream.synchronize().unwrap();
-            h2d_sum += ev0.elapsed_ms(&ev1).unwrap() as f64;
-            k_sum += ev1.elapsed_ms(&ev2).unwrap() as f64;
-            d2h_sum += ev2.elapsed_ms(&ev3).unwrap() as f64;
-        }
-
-        let seg_integral = SegmentTimes {
-            h2d_ms: h2d_sum / ITERS as f64,
-            kernel_ms: k_sum / ITERS as f64,
-            d2h_ms: d2h_sum / ITERS as f64,
-        };
-
-        print_row(
-            "integral (u8)",
-            "-",
-            &format!("{sw}×{sh}"),
-            cpu_integral,
-            &seg_integral,
-        );
     }
 
     // ── morphology (erode, dilate u8) ─────────────────────────────────────────
@@ -2050,5 +2095,42 @@ fn main() {
             cpu_ms,
             &seg,
         );
+    }
+
+    // ── pyramid: pyrup_u8 (source size; the output is 2× each side) ──────────
+
+    for &(sw, sh) in &[(960u32, 540u32), (1920, 1080)] {
+        for channels in [1usize, 3] {
+            let n_src = sw as usize * sh as usize * channels;
+            let src_host: Vec<u8> = (0..n_src).map(|i| (i % 256) as u8).collect();
+            let mut dst_host = vec![0u8; 4 * n_src];
+            let mut src_dev = stream.clone_htod(&src_host).expect("H→D src");
+            let mut dst_dev = stream.alloc_zeros::<u8>(4 * n_src).expect("alloc dst");
+            let (ctx2, stream2) = (ctx.clone(), stream.clone());
+            let cpu_ms = if channels == 1 {
+                cpu_pyrup_u8_ms::<1>(sw, sh)
+            } else {
+                cpu_pyrup_u8_ms::<3>(sw, sh)
+            };
+            let seg = bench_segments(
+                &ctx,
+                &stream,
+                &src_host,
+                &mut dst_host,
+                &mut src_dev,
+                &mut dst_dev,
+                |src, dst| {
+                    launch_pyrup_u8(&ctx2, &stream2, src, dst, sw, sh, channels as u32)
+                        .expect("pyrup_u8");
+                },
+            );
+            print_row(
+                &format!("pyrup_u8 ({channels}c)"),
+                "n/a",
+                &format!("{sw}×{sh}"),
+                cpu_ms,
+                &seg,
+            );
+        }
     }
 }

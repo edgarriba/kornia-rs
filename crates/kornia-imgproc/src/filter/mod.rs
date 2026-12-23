@@ -16,13 +16,17 @@ pub use ops::*;
 mod separable_filter;
 pub use separable_filter::*;
 
-/// Bilateral filter (cv2-byte-exact).
+/// Bilateral filter (see module docs).
 pub mod bilateral;
 pub use bilateral::bilateral_filter;
 
-/// Median blur (cv2/VPI-byte-exact).
+/// Median blur.
 pub mod median;
 pub use median::{median_blur, MedianBlur};
+
+/// Exact box sum and box mean.
+mod box_sum;
+pub use box_sum::{box_mean_u8, box_sum_u8};
 
 /// Integral image (Summed Area Table).
 pub mod integral;

@@ -1,11 +1,18 @@
-use apriltag::DetectorBuilder;
 use criterion::{criterion_group, criterion_main, Criterion};
-use kornia_apriltag::{family::TagFamilyKind, AprilTagDecoder, DecodeTagsConfig};
+use kornia_apriltag::{
+    family::TagFamilyKind,
+    segmentation::{find_connected_components, find_gradient_clusters_cached},
+    threshold::{adaptive_threshold, TileMinMax},
+    union_find::UnionFind,
+    utils::Pixel,
+    AprilTagDecoder, DecodeTagsConfig,
+};
 use kornia_image::Image;
 use kornia_imgproc::color::gray_from_rgb_u8;
 use kornia_io::jpeg::read_image_jpeg_rgb8;
 use std::path::PathBuf;
 
+/// Measures Tag36H11 decoding on a photograph after reporting per-stage timings.
 fn bench_decoding(c: &mut Criterion) {
     let img_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/apriltags_tag36h11.jpg");
@@ -18,34 +25,6 @@ fn bench_decoding(c: &mut Criterion) {
     let kornia_detector_config = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11]).unwrap();
     let mut kornia_detector =
         AprilTagDecoder::new(kornia_detector_config, gray_img.size()).unwrap();
-
-    // AprilTag C
-    let mut apriltag_c_img =
-        apriltag::Image::zeros_with_stride(gray_img.width(), gray_img.height(), gray_img.width())
-            .unwrap();
-    gray_img
-        .as_slice()
-        .iter()
-        .zip(apriltag_c_img.as_slice_mut())
-        .for_each(|(src, dst)| {
-            *dst = *src;
-        });
-
-    let mut apriltag_c_detector = DetectorBuilder::new()
-        .add_family_bits(apriltag::Family::tag_36h11(), 2)
-        .build()
-        .unwrap();
-
-    apriltag_c_detector.set_decimation(2.0);
-
-    // AprilGrid-rs
-    let aprilgrid_img: image::DynamicImage =
-        image::GrayImage::from_vec(img.width() as u32, img.height() as u32, img.to_vec())
-            .unwrap()
-            .into();
-
-    let aprilgrid_detector =
-        aprilgrid::detector::TagDetector::new(&aprilgrid::TagFamily::T36H11, None);
 
     // One-shot stage breakdown before the criterion loops.
     {
@@ -83,9 +62,61 @@ fn bench_decoding(c: &mut Criterion) {
         });
     });
 
+    bench_cached_clusters(c, &gray_img);
+
+    #[cfg(not(windows))]
+    bench_references(c, &img, &gray_img);
+}
+
+/// Measures the public `find_gradient_clusters_cached`, which the decoder does not use, on the
+/// photograph and on a grid of dark squares of the same size, which has far more clusters.
+fn bench_cached_clusters(c: &mut Criterion, photo: &Image<u8, 1>) {
+    let (width, n_pixels) = (photo.width(), photo.as_slice().len());
+    let is_dark = |i: usize| i % width % 16 < 12 && i / width % 16 < 12;
+    let squares = (0..n_pixels)
+        .map(|i| if is_dark(i) { 20 } else { 230 })
+        .collect();
+    let squares = Image::new(photo.size(), squares).unwrap();
+
+    for (name, img) in [("photo", photo), ("squares", &squares)] {
+        let mut bin = Image::from_size_val(img.size(), Pixel::Skip).unwrap();
+        let mut tile_min_max = TileMinMax::new(img.size(), 4);
+        adaptive_threshold(img, &mut bin, &mut tile_min_max, 5).unwrap();
+        let mut components = UnionFind::new(n_pixels);
+        find_connected_components(&bin, &mut components).unwrap();
+
+        c.bench_function(&format!("find_gradient_clusters_cached/{name}"), |b| {
+            b.iter(|| std::hint::black_box(find_gradient_clusters_cached(&bin, &mut components)));
+        });
+    }
+}
+
+/// Runs the reference detectors with image conversion outside the timed loops.
+#[cfg(not(windows))]
+fn bench_references(c: &mut Criterion, img: &Image<u8, 3>, gray_img: &Image<u8, 1>) {
+    let mut apriltag_c_img =
+        apriltag::Image::zeros_with_stride(gray_img.width(), gray_img.height(), gray_img.width())
+            .unwrap();
+    apriltag_c_img
+        .as_slice_mut()
+        .copy_from_slice(gray_img.as_slice());
+
+    let mut apriltag_c_detector = apriltag::DetectorBuilder::new()
+        .add_family_bits(apriltag::Family::tag_36h11(), 2)
+        .build()
+        .unwrap();
+    apriltag_c_detector.set_decimation(2.0);
+
     c.bench_function("apriltag-c", |b| {
         b.iter(|| std::hint::black_box(apriltag_c_detector.detect(&apriltag_c_img)));
     });
+
+    let aprilgrid_img: image::DynamicImage =
+        image::GrayImage::from_vec(img.width() as u32, img.height() as u32, img.to_vec())
+            .unwrap()
+            .into();
+    let aprilgrid_detector =
+        aprilgrid::detector::TagDetector::new(&aprilgrid::TagFamily::T36H11, None);
 
     c.bench_function("aprilgrid-rs", |b| {
         b.iter(|| std::hint::black_box(aprilgrid_detector.detect(&aprilgrid_img)));

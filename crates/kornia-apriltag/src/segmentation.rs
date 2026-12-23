@@ -654,6 +654,122 @@ pub fn find_gradient_clusters(
 
 // ── NEON-accelerated gradient-cluster scan using pre-built rep_cache ──────────
 
+/// Key of a gradient cluster: the two component representatives, smaller one first.
+pub(crate) type ClusterKey = (usize, usize);
+
+/// Points per chunk of [`StripClusters`].
+const CHUNK_LEN: usize = 64;
+
+/// Gradient clusters of one strip of rows, stored in buffers that are reused between frames.
+///
+/// All clusters share `points`, which is divided into chunks of [`CHUNK_LEN`]. A cluster takes
+/// the next free chunk whenever its last one is full, so its points stay in scan order. The
+/// buffers only grow while a frame needs more than any frame before it.
+// Aligned so that strips filled by different threads do not share a cache line.
+#[derive(Default)]
+#[repr(align(128))]
+pub(crate) struct StripClusters {
+    clusters: FxHashMap<ClusterKey, Cluster>,
+    /// Storage of all chunks. `clear` leaves it stale; a cluster's `len` bounds every read.
+    points: Vec<GradientInfo>,
+    /// For each chunk in use, the chunk that continues its cluster, if any.
+    next: Vec<usize>,
+}
+
+/// The chain of chunks that holds one cluster.
+struct Cluster {
+    /// First chunk.
+    first: usize,
+    /// Index in `points` after the newest point. A multiple of `CHUNK_LEN` if its chunk is full.
+    end: usize,
+    /// Number of points; every chunk but the last is full.
+    len: usize,
+}
+
+impl StripClusters {
+    /// Removes all clusters and keeps the buffers.
+    pub(crate) fn clear(&mut self) {
+        self.clusters.clear();
+        self.next.clear();
+    }
+
+    /// Appends a point to a cluster.
+    #[inline]
+    fn push(&mut self, key: ClusterKey, info: GradientInfo) {
+        match self.clusters.get_mut(&key) {
+            Some(cluster) if cluster.end % CHUNK_LEN != 0 => {
+                self.points[cluster.end] = info;
+                cluster.end += 1;
+                cluster.len += 1;
+            }
+            _ => self.push_to_new_chunk(key, info),
+        }
+    }
+
+    /// Appends a point to a cluster that is new or whose last chunk is full.
+    // Kept out of the scan loops, which inline `push` once per neighbor direction.
+    #[cold]
+    #[inline(never)]
+    fn push_to_new_chunk(&mut self, key: ClusterKey, info: GradientInfo) {
+        let chunk = self.next.len();
+        let start = chunk * CHUNK_LEN;
+        self.next.push(0);
+        if self.points.len() == start {
+            self.points.resize(start + CHUNK_LEN, info);
+        }
+        self.points[start] = info;
+
+        let cluster = self.clusters.entry(key).or_insert(Cluster {
+            first: chunk,
+            end: 0,
+            len: 0,
+        });
+        if cluster.len > 0 {
+            self.next[(cluster.end - 1) / CHUNK_LEN] = chunk;
+        }
+        cluster.end = start + 1;
+        cluster.len += 1;
+    }
+}
+
+/// Read access to the gradient clusters of one strip of rows.
+pub(crate) trait ClusterStrip: Sync {
+    /// Returns the keys of the clusters in any order.
+    fn keys(&self) -> impl Iterator<Item = ClusterKey>;
+    /// Returns the points of a cluster in scan order, in pieces; none for an unknown key.
+    fn pieces(&self, key: &ClusterKey) -> impl Iterator<Item = &[GradientInfo]>;
+}
+
+impl ClusterStrip for StripClusters {
+    fn keys(&self) -> impl Iterator<Item = ClusterKey> {
+        self.clusters.keys().copied()
+    }
+
+    fn pieces(&self, key: &ClusterKey) -> impl Iterator<Item = &[GradientInfo]> {
+        let (mut chunk, mut left) = self.clusters.get(key).map_or((0, 0), |c| (c.first, c.len));
+        std::iter::from_fn(move || {
+            if left == 0 {
+                return None;
+            }
+            let n = left.min(CHUNK_LEN);
+            let piece = &self.points[chunk * CHUNK_LEN..][..n];
+            left -= n;
+            chunk = self.next[chunk];
+            Some(piece)
+        })
+    }
+}
+
+impl ClusterStrip for FxHashMap<ClusterKey, Vec<GradientInfo>> {
+    fn keys(&self) -> impl Iterator<Item = ClusterKey> {
+        self.keys().copied()
+    }
+
+    fn pieces(&self, key: &ClusterKey) -> impl Iterator<Item = &[GradientInfo]> {
+        self.get(key).map(Vec::as_slice).into_iter()
+    }
+}
+
 /// Emit one gradient entry when the pixel at `$ni` is in a different large component
 /// with a different color from `$cur_rep` / `$current_pixel`.
 ///
@@ -676,18 +792,16 @@ macro_rules! maybe_add_gradient {
                         (nrep, $cur_rep)
                     };
                     let delta = npix.gradient_to($current_pixel);
-                    $local
-                        .entry(key)
-                        .or_insert_with(|| Vec::with_capacity(256))
-                        .push(GradientInfo {
-                            pos: Point2d {
-                                x: (2 * $x as isize + ($dx as isize)) as u32,
-                                y: (2 * $y as isize + ($dy as isize)) as u32,
-                            },
-                            gx: delta * ($dx as isize),
-                            gy: delta * ($dy as isize),
-                            slope: 0.0,
-                        });
+                    let info = GradientInfo {
+                        pos: Point2d {
+                            x: (2 * $x as isize + ($dx as isize)) as u32,
+                            y: (2 * $y as isize + ($dy as isize)) as u32,
+                        },
+                        gx: delta * ($dx as isize),
+                        gy: delta * ($dy as isize),
+                        slope: 0.0,
+                    };
+                    $local.push(key, info);
                     $any_conn = true;
                 }
             }
@@ -786,9 +900,8 @@ fn gradient_clusters_inner_scalar(
     width: usize,
     y_start: usize,
     y_end: usize,
-) -> FxHashMap<(usize, usize), Vec<GradientInfo>> {
-    let mut local: FxHashMap<(usize, usize), Vec<GradientInfo>> =
-        FxHashMap::with_capacity_and_hasher(128, Default::default());
+    local: &mut StripClusters,
+) {
     for y in y_start..y_end {
         let row_off = y * width;
         let mut connected_last = false;
@@ -805,7 +918,6 @@ fn gradient_clusters_inner_scalar(
             );
         }
     }
-    local
 }
 
 /// NEON-accelerated inner loop (aarch64 only).
@@ -817,6 +929,10 @@ fn gradient_clusters_inner_scalar(
 /// Fast-path rate on a typical AprilTag image: ~85–90% of pixels skip 16 at a time.
 /// Falls back to one inlined scalar pixel (with rep_cache O(1) check) for the ~10–15%
 /// of pixels near genuine Black↔White component boundaries.
+///
+/// # Safety
+/// NEON must be available. Both slices must contain at least `height * width`
+/// elements, with `width >= 3` and `1 <= y_start <= y_end < height`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn gradient_clusters_inner_neon(
@@ -825,10 +941,9 @@ unsafe fn gradient_clusters_inner_neon(
     width: usize,
     y_start: usize,
     y_end: usize,
-) -> FxHashMap<(usize, usize), Vec<GradientInfo>> {
+    local: &mut StripClusters,
+) {
     use std::arch::aarch64::*;
-    let mut local: FxHashMap<(usize, usize), Vec<GradientInfo>> =
-        FxHashMap::with_capacity_and_hasher(128, Default::default());
     let skip_v = vdupq_n_u8(127u8); // Pixel::Skip = 127
 
     let rcp = rep_cache.as_ptr() as *const i8;
@@ -842,14 +957,20 @@ unsafe fn gradient_clusters_inner_neon(
         // outperforms both the correct-offset version and no prefetch on Jetson Orin;
         // likely warms data that the hardware prefetcher would otherwise miss.
         if y + 1 < y_end {
-            let next = rcp.add((y + 1) * width);
+            // SAFETY: The slice has at least height * width u32s and y + 1 < height.
+            let next = unsafe { rcp.add((y + 1) * width) };
             let mut px = 0isize;
             while px < width as isize {
-                core::arch::asm!(
-                    "prfm pldl1keep, [{p}]",
-                    p = in(reg) next.offset(px * 4),
-                    options(nostack, readonly, preserves_flags)
-                );
+                // SAFETY: With px < width and y + 1 < y_end < height,
+                // (y + 1) * width + 4 * px stays within the cache's byte range.
+                // PRFM is a read-only hint and does not modify registers or the stack.
+                unsafe {
+                    core::arch::asm!(
+                        "prfm pldl1keep, [{p}]",
+                        p = in(reg) next.offset(px * 4),
+                        options(nostack, readonly, preserves_flags)
+                    );
+                }
                 px += 16; // 16 u32 = 64 bytes = 1 cache line
             }
         }
@@ -861,14 +982,20 @@ unsafe fn gradient_clusters_inner_neon(
         // no_grad(a, b) = (a == b) | (a == Skip) | (b == Skip)
         // When ALL 16 lanes of all 4 directions are 0xFF → no pixel in [x, x+15]
         // can possibly have a gradient → advance 16 pixels in ~8 NEON ops.
-        while x + 16 <= width - 1 {
-            let src_ptr = src_slice.as_ptr().add(row_off + x) as *const u8;
+        while x + 16 < width {
+            // SAFETY: The current row and interior column x are within the source.
+            let src_ptr = unsafe { src_slice.as_ptr().add(row_off + x).cast::<u8>() };
 
-            let curr_c = vld1q_u8(src_ptr);
-            let right_c = vld1q_u8(src_ptr.add(1));
-            let below_c = vld1q_u8(src_ptr.add(width));
-            let bl_c = vld1q_u8(src_ptr.add(width - 1));
-            let br_c = vld1q_u8(src_ptr.add(width + 1));
+            // SAFETY: The current vector fits in the row by the loop guard.
+            let curr_c = unsafe { vld1q_u8(src_ptr) };
+            // SAFETY: The loop guard leaves a right neighbor for every lane.
+            let right_c = unsafe { vld1q_u8(src_ptr.add(1)) };
+            // SAFETY: The next row exists and has the same width.
+            let below_c = unsafe { vld1q_u8(src_ptr.add(width)) };
+            // SAFETY: x starts at 1, so every below-left lane is within the next row.
+            let bl_c = unsafe { vld1q_u8(src_ptr.add(width - 1)) };
+            // SAFETY: The next row exists and the loop guard leaves a right neighbor for every lane.
+            let br_c = unsafe { vld1q_u8(src_ptr.add(width + 1)) };
 
             let no_r = vorrq_u8(
                 vceqq_u8(curr_c, right_c),
@@ -908,7 +1035,8 @@ unsafe fn gradient_clusters_inner_neon(
                 // NEON inner loop: 4 rep_cache u32 at a time → skip whole group if all MAX.
                 let max_u32v = vdupq_n_u32(u32::MAX);
                 while xi + 4 <= chunk_end {
-                    let rcv = vld1q_u32(rep_cache.as_ptr().add(row_off + xi) as *const u32);
+                    // SAFETY: All four entries fit within the current row of rep_cache.
+                    let rcv = unsafe { vld1q_u32(rep_cache.as_ptr().add(row_off + xi)) };
                     if vminvq_u32(vceqq_u32(rcv, max_u32v)) != 0 {
                         xi += 4;
                         connected_last = false;
@@ -964,8 +1092,6 @@ unsafe fn gradient_clusters_inner_neon(
             x += 1;
         }
     }
-
-    local
 }
 
 /// AVX2-accelerated inner loop (x86_64), mirroring [`gradient_clusters_inner_neon`].
@@ -977,8 +1103,8 @@ unsafe fn gradient_clusters_inner_neon(
 /// to the identical per-pixel `maybe_add_gradient!` logic, so output equals scalar.
 ///
 /// # Safety
-/// AVX2 must be available; row layout must allow reading `width+1` ahead (guaranteed
-/// because `y_end < height` for inner strips and the fast-path is bounded by `width-1`).
+/// AVX2 must be available. Both slices must contain at least `height * width`
+/// elements, with `width >= 3` and `1 <= y_start <= y_end < height`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn gradient_clusters_inner_avx2(
@@ -987,10 +1113,9 @@ unsafe fn gradient_clusters_inner_avx2(
     width: usize,
     y_start: usize,
     y_end: usize,
-) -> FxHashMap<(usize, usize), Vec<GradientInfo>> {
+    local: &mut StripClusters,
+) {
     use std::arch::x86_64::*;
-    let mut local: FxHashMap<(usize, usize), Vec<GradientInfo>> =
-        FxHashMap::with_capacity_and_hasher(128, Default::default());
     let skip_v = _mm256_set1_epi8(127i8); // Pixel::Skip = 127
                                           // Mask with only byte 0 set, used to neutralize the below-left lane of pixel x
                                           // when `connected_last` (that pixel skips its below-left check).
@@ -1006,12 +1131,18 @@ unsafe fn gradient_clusters_inner_avx2(
 
         // 32-pixel color-based fast-path.
         while x + 32 < width {
-            let src_ptr = src_slice.as_ptr().add(row_off + x) as *const u8;
-            let curr = _mm256_loadu_si256(src_ptr as *const __m256i);
-            let right = _mm256_loadu_si256(src_ptr.add(1) as *const __m256i);
-            let below = _mm256_loadu_si256(src_ptr.add(width) as *const __m256i);
-            let bl = _mm256_loadu_si256(src_ptr.add(width - 1) as *const __m256i);
-            let br = _mm256_loadu_si256(src_ptr.add(width + 1) as *const __m256i);
+            // SAFETY: The current row and interior column x are within the source.
+            let src_ptr = unsafe { src_slice.as_ptr().add(row_off + x).cast::<u8>() };
+            // SAFETY: The current vector fits in the row by the loop guard.
+            let curr = unsafe { _mm256_loadu_si256(src_ptr as *const __m256i) };
+            // SAFETY: The loop guard leaves a right neighbor for every lane.
+            let right = unsafe { _mm256_loadu_si256(src_ptr.add(1) as *const __m256i) };
+            // SAFETY: The next row exists and has the same width.
+            let below = unsafe { _mm256_loadu_si256(src_ptr.add(width) as *const __m256i) };
+            // SAFETY: x starts at 1, so every below-left lane is within the next row.
+            let bl = unsafe { _mm256_loadu_si256(src_ptr.add(width - 1) as *const __m256i) };
+            // SAFETY: The next row exists and the loop guard leaves a right neighbor for every lane.
+            let br = unsafe { _mm256_loadu_si256(src_ptr.add(width + 1) as *const __m256i) };
 
             let eqskip_curr = _mm256_cmpeq_epi8(curr, skip_v);
             let no_r = _mm256_or_si256(
@@ -1076,8 +1207,6 @@ unsafe fn gradient_clusters_inner_avx2(
             x += 1;
         }
     }
-
-    local
 }
 
 /// Dispatch to NEON (aarch64), AVX2 (x86_64), or scalar inner loop.
@@ -1087,24 +1216,29 @@ fn gradient_clusters_inner(
     width: usize,
     y_start: usize,
     y_end: usize,
-) -> FxHashMap<(usize, usize), Vec<GradientInfo>> {
+    local: &mut StripClusters,
+) {
     // AArch64: NEON is baseline.
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: AArch64 always has NEON (mandatory in ARMv8-A).
-    return unsafe { gradient_clusters_inner_neon(src_slice, rep_cache, width, y_start, y_end) };
+    // SAFETY: AArch64 has NEON. The only caller checks both slice lengths
+    // and partitions the interior rows before dispatching.
+    return unsafe {
+        gradient_clusters_inner_neon(src_slice, rep_cache, width, y_start, y_end, local)
+    };
 
     // x86_64: AVX2 when the runtime probe confirms it.
     #[cfg(target_arch = "x86_64")]
     if crate::ops::has_avx2() {
-        // SAFETY: AVX2 confirmed by runtime probe.
+        // SAFETY: The runtime probe confirms AVX2. The only caller checks both
+        // slice lengths and partitions the interior rows before dispatching.
         return unsafe {
-            gradient_clusters_inner_avx2(src_slice, rep_cache, width, y_start, y_end)
+            gradient_clusters_inner_avx2(src_slice, rep_cache, width, y_start, y_end, local)
         };
     }
 
     // Portable scalar fallback.
     #[cfg(not(target_arch = "aarch64"))]
-    gradient_clusters_inner_scalar(src_slice, rep_cache, width, y_start, y_end)
+    gradient_clusters_inner_scalar(src_slice, rep_cache, width, y_start, y_end, local)
 }
 
 /// Gradient-cluster scan using a pre-built rep_cache (no union-find traversal in the hot path).
@@ -1112,12 +1246,18 @@ fn gradient_clusters_inner(
 /// rep_cache encodes u32::MAX for pixels that should be skipped (isolated or small components),
 /// else the root pixel index as u32. Built by [`UnionFind::compress_and_fill_rep_cache`].
 ///
-/// Returns no clusters if the image has no interior pixels (smaller than 3x3) or if
+/// Finds no clusters if the image has no interior pixels (smaller than 3x3) or if
 /// `rep_cache` holds fewer than one entry per pixel (the SIMD kernels read it unchecked).
-pub(crate) fn find_gradient_clusters_with_cache(
+///
+/// Each thread scans one strip of rows into one entry of `strips`, whose earlier contents are
+/// replaced. `strips` grows to the thread count and never shrinks; unused entries are empty.
+pub(crate) fn find_gradient_clusters_into(
     src: &Image<Pixel, 1>,
     rep_cache: &[u32],
-) -> Vec<FxHashMap<(usize, usize), Vec<GradientInfo>>> {
+    strips: &mut Vec<StripClusters>,
+) {
+    strips.iter_mut().for_each(StripClusters::clear);
+
     let height = src.height();
     let width = src.width();
     let src_slice = src.as_slice();
@@ -1128,22 +1268,45 @@ pub(crate) fn find_gradient_clusters_with_cache(
         || height < 3
         || n_pixels.is_none_or(|n| rep_cache.len() < n || src_slice.len() < n)
     {
-        return Vec::new();
+        return;
     }
 
     let n_threads = rayon::current_num_threads().max(1);
     let inner_rows = height.saturating_sub(2);
     let strip_h = inner_rows.div_ceil(n_threads);
+    if strips.len() < n_threads {
+        strips.resize_with(n_threads, StripClusters::default);
+    }
 
-    (0..n_threads)
-        .into_par_iter()
-        .map(|t| {
+    strips[..n_threads]
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(t, strip)| {
             let y_start = 1 + t * strip_h;
             if y_start >= height - 1 {
-                return FxHashMap::default();
+                return;
             }
             let y_end = (y_start + strip_h).min(height - 1);
-            gradient_clusters_inner(src_slice, rep_cache, width, y_start, y_end)
+            gradient_clusters_inner(src_slice, rep_cache, width, y_start, y_end, strip);
+        });
+}
+
+/// Like [`find_gradient_clusters_into`], but returns one owned map per strip.
+pub(crate) fn find_gradient_clusters_with_cache(
+    src: &Image<Pixel, 1>,
+    rep_cache: &[u32],
+) -> Vec<FxHashMap<ClusterKey, Vec<GradientInfo>>> {
+    let mut strips = Vec::new();
+    find_gradient_clusters_into(src, rep_cache, &mut strips);
+    strips
+        .par_iter()
+        .map(|strip| {
+            let owned = |(key, cluster): (&ClusterKey, &Cluster)| {
+                let mut points = Vec::with_capacity(cluster.len);
+                strip.pieces(key).for_each(|p| points.extend_from_slice(p));
+                (*key, points)
+            };
+            strip.clusters.iter().map(owned).collect()
         })
         .collect()
 }
@@ -1162,11 +1325,13 @@ pub fn find_gradient_clusters_cached(
 }
 
 #[cfg(test)]
+mod strip_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::threshold::{adaptive_threshold, TileMinMax};
     use kornia_image::ImageSize;
-    use kornia_io::png::read_image_png_mono8;
 
     #[test]
     fn test_segmentation_tiny_images() -> Result<(), Box<dyn std::error::Error>> {
@@ -1259,7 +1424,7 @@ mod tests {
 
     #[test]
     fn test_segmentation() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
         let mut bin = Image::from_size_val(src.size(), Pixel::Skip)?;
 
         let mut tile_min_max = TileMinMax::new(src.size(), 4);
@@ -1277,16 +1442,13 @@ mod tests {
             union_representatives.push(' ');
         }
 
+        let golden = crate::fixtures::path("apriltag_pixel_representatives.txt");
         if std::env::var("REGEN_GOLDEN").is_ok() {
-            std::fs::write(
-                "../../tests/data/apriltag_pixel_representatives.txt",
-                &union_representatives,
-            )?;
+            std::fs::write(golden, union_representatives)?;
             return Ok(());
         }
 
-        let expected =
-            std::fs::read_to_string("../../tests/data/apriltag_pixel_representatives.txt")?;
+        let expected = std::fs::read_to_string(golden)?;
 
         // The stored representatives are union-find root indices, whose absolute
         // values depend on scan/merge order (and thus differ across the NEON/AVX2/
@@ -1315,7 +1477,7 @@ mod tests {
 
     #[test]
     fn test_gradient_clusters() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
         let mut bin = Image::from_size_val(src.size(), Pixel::Skip)?;
 
         let mut tile_min_max = TileMinMax::new(src.size(), 4);
@@ -1330,7 +1492,8 @@ mod tests {
         // However, we know from the expected data file that there are exactly 3 unique clusters,
         // each with a distinct length: 48, 188, and 192. We match clusters by their length and
         // compare their string representations to the expected output for each size.
-        let expected = std::fs::read_to_string("../../tests/data/apriltag_gradient_clusters.txt")?;
+        let expected =
+            std::fs::read_to_string(crate::fixtures::path("apriltag_gradient_clusters.txt"))?;
         let mut expected_len_48 = String::new();
         let mut expected_len_188 = String::new();
         let mut expected_len_192 = String::new();

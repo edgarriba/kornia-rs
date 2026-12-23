@@ -9,31 +9,53 @@ pub mod ransac;
 /// LM-based pose refinement.
 pub mod refine;
 
-/// LM pose refinement with an analytic Jacobian.
+/// LM pose refinement without distortion that does not allocate.
 pub mod refine_analytic;
 
 /// AP3P solver implementation.
 pub mod ap3p;
 
+/// P3P solver of Ding et al. (CVPR 2023).
+pub mod p3p;
+
+/// Upright two-point solver (UP2P) for a known vertical direction.
+pub mod up2p;
+
 /// Multi-camera rig pose from ray matches: AP3P lifted to the rig, with RANSAC.
 pub mod rig;
 
+/// SQPnP: least-squares pose from all points, for flat targets that are small or noisy.
+pub mod sqpnp;
+
 mod ops;
+mod reprojection;
+#[cfg(test)]
+mod tests_flat;
+#[cfg(test)]
+mod tests_refine;
 
 pub use ap3p::{AP3PParams, AP3P};
 pub use epnp::{EPnP, EPnPParams};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use kornia_imgproc::calibration::distortion::PolynomialDistortion;
-pub use ransac::{solve_pnp_ransac, PnPRansacError, PnPRansacResult, RansacParams};
+pub use p3p::P3P;
+pub use ransac::{
+    solve_pnp_ransac, solve_pnp_ransac_guided, solve_pnp_ransac_guided_with_rng,
+    solve_pnp_ransac_normalized, solve_pnp_ransac_normalized_guided,
+    solve_pnp_ransac_normalized_guided_with_rng, solve_pnp_ransac_normalized_with_rng,
+    solve_pnp_ransac_with_rng, PnPRansacError, PnPRansacResult, RansacParams, Refinement,
+};
 pub use refine::{refine_pose_lm, LMRefineParams};
 pub use refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
+pub use sqpnp::SQPnP;
 use thiserror::Error;
+pub use up2p::UP2PParams;
 
 /// Error types for PnP solvers.
 #[derive(Debug, Error)]
 pub enum PnPError {
     /// Invalid input data - insufficient correspondences for the specific solver.
-    #[error("PnP solver requires at least {required} 2D-3D correspondences, got {actual}")]
+    #[error("PnP solver requires {required} 2D-3D correspondences, got {actual}")]
     InsufficientCorrespondences {
         /// Minimum number of correspondences required by the solver.
         required: usize,
@@ -132,12 +154,21 @@ pub trait PnPSolver {
 pub enum PnPMethod {
     /// Efficient PnP solver with a user-supplied parameter object.
     EPnP(EPnPParams),
-    /// Efficient PnP solver with the module's default parameters.
+    /// Efficient PnP solver with the module's default parameters. Inside
+    /// [`solve_pnp_ransac`] it solves the 4-point minimal samples without LM;
+    /// with `refit` (the default) the winner is then polished by Huber
+    /// Levenberg–Marquardt from the RANSAC pose. The optional periodic LO (`lo_every > 0`) refits the
+    /// incumbent's inliers with linear EPnP followed by Levenberg–Marquardt
+    /// from that pose, as for AP3P.
     EPnPDefault,
     /// Algebraic Perspective-3-Point solver with a user-supplied parameter object.
     AP3P(AP3PParams),
     /// Algebraic Perspective-3-Point solver with the module's default parameters.
     AP3PDefault,
+    /// Perspective-3-Point solver of Ding et al. (CVPR 2023): AP3P's poses on
+    /// well-posed samples, plus the roots AP3P's quartic misses on real ones,
+    /// from a cubic instead of a quartic. It has no parameters.
+    P3P,
 }
 
 /// Dispatch function that routes to the chosen PnP solver.
@@ -153,5 +184,6 @@ pub fn solve_pnp(
         PnPMethod::EPnPDefault => EPnP::solve(world, image, k, distortion, &EPnPParams::default()),
         PnPMethod::AP3P(params) => AP3P::solve(world, image, k, distortion, &params),
         PnPMethod::AP3PDefault => AP3P::solve(world, image, k, distortion, &AP3PParams::default()),
+        PnPMethod::P3P => P3P::solve(world, image, k, distortion, &()),
     }
 }

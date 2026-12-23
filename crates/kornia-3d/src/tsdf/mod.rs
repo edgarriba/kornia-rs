@@ -1,11 +1,21 @@
 //! Truncated signed distance fields on a sparse block grid, fused from
-//! several pinhole depth cameras per step.
+//! several pinhole depth cameras per step, raycast and meshed, alone or as
+//! submaps of several agents.
 //!
 //! [`TsdfVolume`] stores voxels in 8³ blocks, allocated on demand from a
 //! block hash, and fuses pinhole depth cameras ([`PinholeSensor`]) with the
 //! projective running mean of KinectFusion (Newcombe et al., ISMAR 2011) and
 //! Voxel Hashing (Nießner et al., SIGGRAPH Asia 2013), the same update as
-//! Open3D's `t.geometry.VoxelBlockGrid` and nvblox.
+//! Open3D's `t.geometry.VoxelBlockGrid` and nvblox. A volume raycasts
+//! depth, vertex and normal maps of a pinhole view
+//! ([`TsdfVolume::raycast_into`]) and extracts its zero level set with
+//! marching cubes (Lorensen & Cline, SIGGRAPH 1987), in full
+//! ([`TsdfVolume::extract_mesh_into`]) or per changed block
+//! ([`TsdfVolume::update_mesh_cache`]). [`SubmapTsdf`] keeps one active
+//! submap per agent; a loop closure moves submaps rigidly
+//! ([`SubmapTsdf::set_submap_poses`]) without re-integrating. With the
+//! `cuda` feature, `CudaTsdfVolume` and `CudaSubmapTsdf` run the same
+//! integration, raycast and meshing on the GPU with bit-identical results.
 //!
 //! # Conventions
 //!
@@ -19,36 +29,74 @@
 //!
 //! # Determinism
 //!
-//! Every kernel evaluates the same `f32` op sequence (from
+//! Every kernel, CPU or CUDA, evaluates the same `f32` op sequence (from
 //! `kornia_oxide_kernels::tsdf_core`): each `+ - * /` is one IEEE op, fused
 //! multiply-adds are explicit and correctly rounded, no transcendental runs
 //! per voxel. Block pool indices are assigned in ascending key order, block
-//! iteration is in ascending key order, and the observations of a step are
-//! applied in slice order, so the stored bits do not depend on the kernel,
-//! thread count or hash layout.
+//! iteration and meshes are in ascending key order, the observations of a
+//! step are applied in slice order, and a multi-agent batch in `(stamp,
+//! agent, sensor)` order, so the stored bits do not depend on the kernel,
+//! thread count, hash layout or the order of steps within one batch.
+//! Across batches nothing is reordered: an agent's stamps must increase
+//! ([`TsdfError::StaleStamp`]), and when agents compete for shared capacity
+//! the call boundaries can change the result.
 //!
 //! Departures from VoxelBlockGrid: the weight is an integer count (`u16`)
 //! and colour is stored as `u8` with its own capped weight; a voxel is
 //! updated only by observations that touched its block in the same step;
 //! the pixel rule is `floor(coord + 0.5)`.
 //!
+//! # Threads and floating point
+//!
+//! The kernels need round-to-nearest without flush-to-zero or
+//! denormals-are-zero; every call checks the calling thread
+//! ([`TsdfError::FpEnvironment`]). Inside a rayon pool of more than one
+//! thread (`ThreadPool::install`), [`TsdfKernel::Simd`] integration and
+//! every raycast run in parallel, with the same bits; elsewhere serially
+//! (entering a pool from outside allocates in rayon's job injector, so
+//! install one for parallelism). A pool's workers are checked once, on its
+//! first call from that pool, and must keep the default environment for the
+//! pool's lifetime: a later change is not detected.
+//!
 //! [`TsdfVolume`]: crate::tsdf::TsdfVolume
 //! [`PinholeSensor`]: crate::tsdf::PinholeSensor
+//! [`TsdfVolume::raycast_into`]: crate::tsdf::TsdfVolume::raycast_into
+//! [`TsdfVolume::extract_mesh_into`]: crate::tsdf::TsdfVolume::extract_mesh_into
+//! [`TsdfVolume::update_mesh_cache`]: crate::tsdf::TsdfVolume::update_mesh_cache
+//! [`SubmapTsdf`]: crate::tsdf::SubmapTsdf
+//! [`SubmapTsdf::set_submap_poses`]: crate::tsdf::SubmapTsdf::set_submap_poses
 //! [`Pose3d::transform_point`]: crate::pose::Pose3d::transform_point
 //! [`TsdfParams::max_weight`]: crate::tsdf::TsdfParams::max_weight
+//! [`TsdfError::FpEnvironment`]: crate::tsdf::TsdfError::FpEnvironment
+//! [`TsdfKernel::Simd`]: crate::tsdf::TsdfKernel::Simd
+//! [`TsdfError::StaleStamp`]: crate::tsdf::TsdfError::StaleStamp
 
 mod alloc;
+#[cfg(feature = "cuda")]
+mod cuda;
 mod integrate;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod integrate_neon;
+mod mesh;
+mod raycast;
 mod sensor;
+mod submap;
 mod volume;
 mod workspace;
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "cuda")]
+pub use cuda::{CudaSubmapTsdf, CudaTsdfVolume};
+pub use mesh::{BlockMeshCache, MeshParams, MeshUpdateStats};
+pub(crate) use raycast::range_tile_words;
+pub use raycast::{RaycastMaps, RaycastParams};
 pub use sensor::{DepthRef, PinholeSensor, SensorObservation};
+pub use submap::{
+    AgentStep, BatchReport, MemoryReport, RigSensor, SensorFrame, SensorRig, SpawnPolicy,
+    StepReport, SubmapFilter, SubmapFrame, SubmapMeshCache, SubmapParams, SubmapPose, SubmapTsdf,
+};
 pub use volume::{BlockView, TsdfVolume, Voxel};
 pub use workspace::{TsdfWorkspace, WorkspaceHint};
 
@@ -120,9 +168,49 @@ pub enum TsdfError {
         z: i32,
     },
 
+    /// A frame names a sensor that is not in its agent's rig.
+    #[error("sensor {0:?} is not in the rig")]
+    UnknownSensor(SensorId),
+
     /// The block index names a page past the voxel pool: a bug, not bad input.
     #[error("block index names a page past the voxel pool")]
     CorruptIndex,
+
+    /// A sensor appears twice (in a rig or in one step).
+    #[error("sensor {0:?} given twice")]
+    DuplicateSensor(SensorId),
+
+    /// The agent was never added.
+    #[error("agent {0:?} is not registered")]
+    UnknownAgent(AgentId),
+
+    /// The agent was added twice.
+    #[error("agent {0:?} registered twice")]
+    DuplicateAgent(AgentId),
+
+    /// No submap has this id.
+    #[error("submap {0:?} not found")]
+    UnknownSubmap(SubmapId),
+
+    /// Two steps of a batch share `(agent, stamp)`.
+    #[error("step ({agent:?}, {stamp}) given twice")]
+    DuplicateStep {
+        /// Agent of the step.
+        agent: AgentId,
+        /// Stamp of the step.
+        stamp: u64,
+    },
+
+    /// A step's stamp does not exceed the agent's last applied stamp.
+    #[error("agent {agent:?}: stamp {got} <= last applied {last}")]
+    StaleStamp {
+        /// Agent of the step.
+        agent: AgentId,
+        /// Last applied stamp.
+        last: u64,
+        /// Stamp of the rejected step.
+        got: u64,
+    },
 
     /// The block pool is full under [`PoolGrowth::Fixed`] (or would exceed
     /// `u32` indices).
@@ -130,13 +218,91 @@ pub enum TsdfError {
     PoolFull {
         /// Pool capacity in blocks.
         capacity: usize,
-        /// Blocks the step needs.
+        /// Blocks the step needs (the CUDA backend reports a lower bound
+        /// once a step's misses overflow its `2^16`-slot miss set and the
+        /// pool cannot hold them).
         needed: usize,
     },
 
-    /// The calling thread does not round to nearest, or flushes subnormals.
+    /// Every submap slot is in use under [`PoolGrowth::Fixed`].
+    #[error("all {max} submap slots are in use")]
+    TooManySubmaps {
+        /// Submap slots.
+        max: usize,
+    },
+
+    /// The mesh has more vertices than `u32` indices address.
+    #[error("mesh has {vertices} vertices, more than u32 indices address")]
+    MeshTooLarge {
+        /// Vertex count.
+        vertices: usize,
+    },
+
+    /// The calling thread, or a worker of the rayon pool it runs in, does
+    /// not round to nearest, or flushes subnormals.
     #[error("floating-point environment is not round-to-nearest without flush-to-zero")]
     FpEnvironment,
+
+    /// A step of [`SubmapTsdf::integrate_batch`] failed.
+    #[error("batch step {index} failed: {source}")]
+    Batch {
+        /// Index of the failing step in the input slice.
+        index: usize,
+        /// The step's error.
+        #[source]
+        source: Box<TsdfError>,
+    },
+
+    /// A CUDA driver call failed; the device volume is unspecified.
+    #[cfg(feature = "cuda")]
+    #[error("CUDA error: {0}")]
+    Cuda(String),
+
+    /// The device is older than the kernels' PTX target.
+    #[cfg(feature = "cuda")]
+    #[error(
+        "CUDA device has compute capability {major}.{minor}; the TSDF kernels need 7.5 or newer"
+    )]
+    UnsupportedComputeCapability {
+        /// Major compute capability.
+        major: i32,
+        /// Minor compute capability.
+        minor: i32,
+    },
+
+    /// Built with the stub PTX (`kornia-oxide-kernels` without its `ptx`
+    /// feature's prebuilt module).
+    #[cfg(feature = "cuda")]
+    #[error("built without the cuda-oxide PTX (stub)")]
+    KernelsUnavailable,
+
+    /// A device block-hash insert found no free slot. Tables hold at least
+    /// twice their block capacity, so this is an internal sizing error; the
+    /// step or growth that hit it is not applied.
+    #[cfg(feature = "cuda")]
+    #[error("device block hash full ({slots} slots)")]
+    HashFull {
+        /// Slots of the full table.
+        slots: usize,
+    },
+}
+
+/// Opaque agent (robot, rig) id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AgentId(pub u32);
+
+/// Opaque sensor id, unique within a rig.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SensorId(pub u32);
+
+/// Submap id: its agent and its spawn sequence number; ordered by agent,
+/// then sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubmapId {
+    /// Agent that owns (and alone writes) the submap.
+    pub agent: AgentId,
+    /// Spawn order within the agent, from 0.
+    pub seq: u32,
 }
 
 /// Packed block coordinates; ascending order is ascending `(x, y, z)`.
@@ -167,20 +333,12 @@ impl BlockKey {
         Ok(Self(tc::pack_block_key([x, y, z])))
     }
 
-    /// Block coordinates.
-    ///
-    /// # Returns
-    ///
-    /// `[x, y, z]`, each in `[-2^20, 2^20)`; infallible.
+    /// Block coordinates, each in `[-2^20, 2^20)`.
     pub fn coords(self) -> [i32; 3] {
         tc::unpack_block_key(self.0)
     }
 
-    /// The packed key.
-    ///
-    /// # Returns
-    ///
-    /// The `u64` the hash stores; infallible.
+    /// The packed key the hash stores.
     pub fn bits(self) -> u64 {
         self.0
     }
@@ -214,8 +372,7 @@ impl TsdfLayout {
     /// # Arguments
     ///
     /// * `voxel_size` - Voxel edge in metres, finite, in `[1e-4, 10]`.
-    /// * `trunc_voxels` - Truncation in voxels, finite, in `[1, 64]`
-    ///   (VoxelBlockGrid's `trunc_voxel_multiplier`).
+    /// * `trunc_voxels` - Truncation in voxels, finite, in `[1, 64]`.
     ///
     /// # Returns
     ///
@@ -259,28 +416,16 @@ impl TsdfLayout {
     }
 
     /// Voxel edge in metres.
-    ///
-    /// # Returns
-    ///
-    /// The value given to (or derived by) [`TsdfLayout::new`]; infallible.
     pub fn voxel_size(&self) -> f32 {
         self.voxel_size
     }
 
     /// Truncation in voxels.
-    ///
-    /// # Returns
-    ///
-    /// The value given to (or derived by) [`TsdfLayout::new`]; infallible.
     pub fn trunc_voxels(&self) -> f32 {
         self.trunc_voxels
     }
 
     /// Truncation distance in metres.
-    ///
-    /// # Returns
-    ///
-    /// The value given to (or derived by) [`TsdfLayout::new`]; infallible.
     pub fn truncation(&self) -> f32 {
         self.trunc
     }
@@ -383,7 +528,7 @@ impl DepthRange {
 /// What happens when a step needs more blocks than the pool holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolGrowth {
-    /// Fail with [`TsdfError::PoolFull`].
+    /// Fail with [`TsdfError::PoolFull`] (or [`TsdfError::TooManySubmaps`]).
     Fixed,
     /// Double the capacity (an allocating, cold frame).
     Geometric,
@@ -393,15 +538,11 @@ pub enum PoolGrowth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum TsdfKernel {
-    /// Portable scalar reference, single-threaded.
+    /// Portable scalar reference, single-threaded integration.
     Scalar,
-    /// NEON on aarch64 (scalar elsewhere), the same bits as `Scalar`. Inside
-    /// a rayon pool (`ThreadPool::install`) each observation's blocks run
-    /// one per task in the current pool. Outside any pool the blocks run
-    /// serially on the calling thread, because entering a pool from outside
-    /// allocates in rayon's job injector; install a pool for parallelism.
-    /// The pool's workers must keep the default floating-point environment
-    /// (see [`TsdfWorkspace`]).
+    /// NEON on aarch64 (scalar elsewhere), the same bits as `Scalar`; an
+    /// observation's blocks run one per task inside a pool, see
+    /// [threads](crate::tsdf#threads-and-floating-point).
     #[default]
     Simd,
 }
@@ -466,7 +607,7 @@ pub const BLOCK_VOXELS: usize = tc::BLOCK_VOXELS;
 /// Largest pool (in blocks) whose voxel indices fit `u32`.
 pub(crate) const MAX_BLOCKS: usize = u32::MAX as usize / BLOCK_VOXELS;
 
-/// Counters of one integration step.
+/// Counters of one integration step (or the sum over a batch).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IntegrateStats {
     /// Pixels with a kept depth sample, over all observations.
@@ -481,15 +622,30 @@ pub struct IntegrateStats {
     pub out_of_range: u64,
 }
 
-/// Host impl of the shared core's ops: correctly rounded `fma` on every
-/// supported target (`fmadd` on aarch64, `vfmadd` or the C library `fmaf`
-/// on x86_64).
+impl IntegrateStats {
+    pub(crate) fn accumulate(&mut self, o: &IntegrateStats) {
+        self.valid_pixels = self.valid_pixels.saturating_add(o.valid_pixels);
+        self.touched_blocks = self.touched_blocks.saturating_add(o.touched_blocks);
+        self.new_blocks = self.new_blocks.saturating_add(o.new_blocks);
+        self.updated_voxels = self.updated_voxels.saturating_add(o.updated_voxels);
+        self.out_of_range = self.out_of_range.saturating_add(o.out_of_range);
+    }
+}
+
+/// Host impl of the shared core's ops: correctly rounded `fma` and `sqrt`
+/// on every supported target (`fmadd`/`fsqrt` on aarch64, `vfmadd` or the C
+/// library `fmaf` on x86_64).
 pub(crate) struct StdOps;
 
 impl tc::F32Ops for StdOps {
     #[inline(always)]
     fn fma(a: f32, b: f32, c: f32) -> f32 {
         a.mul_add(b, c)
+    }
+
+    #[inline(always)]
+    fn sqrt(x: f32) -> f32 {
+        x.sqrt()
     }
 }
 

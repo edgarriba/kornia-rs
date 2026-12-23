@@ -29,6 +29,10 @@ pub mod warp_perspective;
 /// fixed point, byte-exact with the CPU `warp_perspective_u8`).
 pub mod warp_perspective_u8;
 
+/// Native CUDA u8 warp-affine and warp-perspective kernels with nearest
+/// sampling (byte-exact with the CPU nearest arms).
+pub(crate) mod warp_u8_nearest;
+
 /// Native CUDA remap kernel — generic warp via precomputed coordinate maps.
 pub mod remap;
 
@@ -38,22 +42,21 @@ pub mod color;
 /// Native CUDA SIFT scale-space, detector, descriptor and matcher.
 pub mod sift;
 
-/// Bilateral-filter kernel (byte-exact vs the CPU path and cv2).
+/// Bilateral-filter kernel (byte-exact vs the CPU path).
 pub mod bilateral;
 
-/// Canny edge-detection kernels (byte-exact vs the CPU path and cv2).
+/// Canny edge-detection kernels (byte-exact vs the CPU path).
 pub mod canny;
 
 /// Connected-component labeling kernels (label-identical to the CPU
-/// union-find and cv2's SAUF numbering).
+/// union-find numbering).
 pub mod ccl;
 
-/// CLAHE LUT-build + blend kernels (byte-exact vs the CPU path and cv2).
+/// CLAHE LUT-build + blend kernels (byte-exact vs the CPU path).
 pub mod clahe;
 pub mod histogram;
 
-/// Median-blur sorting-network kernels (byte-exact vs the CPU path, cv2
-/// and VPI).
+/// Median-blur sorting-network kernels (byte-exact vs the CPU path).
 pub mod median;
 
 /// Flying-pixel mask and removal kernels (bit-identical to the CPU `depth`

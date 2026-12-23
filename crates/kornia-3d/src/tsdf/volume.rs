@@ -1,6 +1,8 @@
 //! Block storage: the per-volume block index (hash, sorted keys, page
 //! table, epochs) and the SoA voxel pools, plus [`TsdfVolume`].
 
+use std::cell::Cell;
+
 use kornia_oxide_kernels::tsdf_core as tc;
 
 use super::{BlockKey, PoolGrowth, TsdfError, TsdfLayout, TsdfParams, MAX_BLOCKS};
@@ -9,11 +11,11 @@ use super::{BlockKey, PoolGrowth, TsdfError, TsdfLayout, TsdfParams, MAX_BLOCKS}
 const MIN_HASH_SLOTS: usize = 2;
 
 /// Hash slots for `capacity` blocks: a power of two `>= 2 * capacity`.
-fn hash_slots(capacity: usize) -> usize {
+pub(crate) fn hash_slots(capacity: usize) -> usize {
     (2 * capacity).next_power_of_two().max(MIN_HASH_SLOTS)
 }
 
-/// The block index of one volume: which keys exist and where
+/// The block index of one volume (or submap): which keys exist and where
 /// their voxels live. Local pool indices are dense, append-only and
 /// assigned in ascending key order per step.
 #[derive(Debug, Clone)]
@@ -40,6 +42,15 @@ pub(crate) struct BlockIndex {
     pub(crate) capacity: usize,
     /// Steps applied (the epoch of the latest one).
     pub(crate) epoch: u64,
+    /// Content lineage ([`next_source`]): a mesh cache resets when it changes.
+    pub(crate) source: u64,
+}
+
+/// A fresh content-lineage id (never 0, the empty cache's).
+pub(crate) fn next_source() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl BlockIndex {
@@ -57,6 +68,7 @@ impl BlockIndex {
             mark_epoch: 0,
             capacity,
             epoch: 0,
+            source: next_source(),
         }
     }
 
@@ -206,6 +218,12 @@ impl Pools {
         self.capacity = capacity;
     }
 
+    /// Bytes of `pages` pages.
+    pub(crate) fn page_bytes(&self, pages: usize) -> usize {
+        // tsdf f32 + weight u16 (+ rgbw u32), as in `bytes`
+        pages * tc::BLOCK_VOXELS * (4 + 2 + if self.color { 4 } else { 0 })
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.tsdf.capacity() * 4 + self.weight.capacity() * 2 + self.rgbw.capacity() * 4
     }
@@ -274,6 +292,56 @@ pub(crate) fn insert_blocks(index: &mut BlockIndex, pools: &mut Pools, misses: &
             j -= 1;
         }
         k -= 1;
+    }
+}
+
+/// Read access to a volume's voxels, as the shared core samples them.
+#[derive(Clone, Copy)]
+pub(crate) struct VolumeRef<'a> {
+    pub(crate) index: &'a BlockIndex,
+    pub(crate) pools: &'a Pools,
+    pub(crate) grid: tc::Grid,
+}
+
+/// A [`VolumeRef`] that keeps its last block lookup, for one ray.
+pub(crate) struct RaySampler<'v> {
+    view: VolumeRef<'v>,
+    last: Cell<(u64, Option<usize>)>,
+}
+
+impl<'v> RaySampler<'v> {
+    pub(crate) fn new(view: VolumeRef<'v>) -> Self {
+        Self {
+            view,
+            last: Cell::new((tc::EMPTY_KEY, None)),
+        }
+    }
+}
+
+impl tc::VoxelSampler for RaySampler<'_> {
+    #[inline(always)]
+    fn sample(&self, g: [i32; 3]) -> Option<(f32, u16)> {
+        let l = tc::BLOCK_LOG2;
+        let key = tc::pack_block_key([g[0] >> l, g[1] >> l, g[2] >> l]);
+        let base = match self.last.get() {
+            (k, b) if k == key => b,
+            _ => {
+                let b = self.view.index.block_base(key);
+                self.last.set((key, b));
+                b
+            }
+        }?;
+        let m = (1 << l) - 1;
+        let i = base + tc::local_index([g[0] & m, g[1] & m, g[2] & m]);
+        Some((self.view.pools.tsdf[i], self.view.pools.weight[i]))
+    }
+}
+
+impl tc::VoxelSampler for VolumeRef<'_> {
+    #[inline(always)]
+    fn sample(&self, g: [i32; 3]) -> Option<(f32, u16)> {
+        let i = self.index.voxel_slot(g)?;
+        Some((self.pools.tsdf[i], self.pools.weight[i]))
     }
 }
 
@@ -396,6 +464,14 @@ impl TsdfVolume {
         &self.params
     }
 
+    pub(crate) fn view(&self) -> VolumeRef<'_> {
+        VolumeRef {
+            index: &self.index,
+            pools: &self.pools,
+            grid: self.layout.grid(),
+        }
+    }
+
     /// Reserves room for `additional_blocks` more blocks (an explicit,
     /// allocating growth, in either growth mode).
     ///
@@ -508,5 +584,48 @@ impl TsdfVolume {
     #[cfg(test)]
     pub(crate) fn content_hash(&self) -> u64 {
         content_hash(&self.index, &self.pools)
+    }
+
+    /// Test hook: allocates `keys` and stores `tsd(centre)` (weight 1) in
+    /// every voxel where it returns `Some`.
+    #[cfg(test)]
+    pub(crate) fn fill_for_test(
+        &mut self,
+        keys: &mut Vec<u64>,
+        tsd: impl Fn([f32; 3]) -> Option<f32>,
+    ) -> Result<(), TsdfError> {
+        keys.sort_unstable();
+        keys.dedup();
+        keys.retain(|&k| self.index.lookup(k).is_none());
+        ensure_capacity(
+            &mut self.index,
+            &mut self.pools,
+            self.params.growth,
+            keys.len(),
+        )?;
+        insert_blocks(&mut self.index, &mut self.pools, keys);
+        self.index.epoch += 1;
+        let grid = self.layout.grid();
+        let b = tc::BLOCK_DIM;
+        for &(key, p) in &self.index.sorted {
+            self.index.modified[p as usize] = self.index.epoch;
+            let bc = tc::unpack_block_key(key);
+            let base = self.index.pages[p as usize] as usize * tc::BLOCK_VOXELS;
+            for lz in 0..b {
+                for ly in 0..b {
+                    for lx in 0..b {
+                        let g = [bc[0] * b + lx, bc[1] * b + ly, bc[2] * b + lz];
+                        let c =
+                            tc::voxel_centre::<super::StdOps>(g, grid.voxel_size, grid.half_voxel);
+                        if let Some(v) = tsd(c) {
+                            let i = base + tc::local_index([lx, ly, lz]);
+                            self.pools.tsdf[i] = v;
+                            self.pools.weight[i] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

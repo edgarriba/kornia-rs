@@ -2,13 +2,15 @@
 //! scalar elsewhere) against the serial scalar reference, bit for bit: block
 //! keys, every voxel's bits, counters. Scenes: analytic renders,
 //! stress inputs where fused and unfused arithmetic differ, image widths of
-//! every residue mod 4, multi-sensor steps and (ignored by default, needs
-//! `KORNIA_TSDF_REPLICA`) 20 Replica room0 frames.
+//! every residue mod 4, multi-sensor steps, multi-agent batches and
+//! (ignored by default, needs `KORNIA_TSDF_REPLICA`) 20 Replica room0
+//! frames.
 
 use super::*;
 
-/// The first voxel whose bits differ, for the failure message.
-fn first_diff(a: &TsdfVolume, b: &TsdfVolume) -> Option<String> {
+/// The first voxel whose bits differ between `a` and `b` (labelled
+/// `names`), for the failure message.
+pub(super) fn first_diff(a: &TsdfVolume, b: &TsdfVolume, names: [&str; 2]) -> Option<String> {
     if !a.block_keys().eq(b.block_keys()) {
         return Some("block keys differ".into());
     }
@@ -23,11 +25,13 @@ fn first_diff(a: &TsdfVolume, b: &TsdfVolume) -> Option<String> {
                 || rgb(&va) != rgb(&vb)
             {
                 return Some(format!(
-                    "block {:?} voxel {i}: scalar ({}, {}, {:?}) simd ({}, {}, {:?})",
+                    "block {:?} voxel {i}: {} ({}, {}, {:?}) {} ({}, {}, {:?})",
                     key.coords(),
+                    names[0],
                     va.tsdf[i],
                     va.weight[i],
                     rgb(&va),
+                    names[1],
                     vb.tsdf[i],
                     vb.weight[i],
                     rgb(&vb)
@@ -36,17 +40,6 @@ fn first_diff(a: &TsdfVolume, b: &TsdfVolume) -> Option<String> {
         }
     }
     None
-}
-
-/// A shared 4-worker pool: `Simd` runs one block per task inside it.
-fn shared_pool() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .expect("rayon pool")
-    })
 }
 
 /// Integrates `steps` into fresh volumes with `Scalar`, `Simd` outside a
@@ -72,7 +65,7 @@ fn same(
         updated += sa.updated_voxels;
     }
     for (name, v) in [("serial", &b), ("pool", &c)] {
-        if let Some(d) = first_diff(&a, v) {
+        if let Some(d) = first_diff(&a, v, ["scalar", "simd"]) {
             panic!("{label} {name}: {d}");
         }
         assert_eq!(a.content_hash(), v.content_hash(), "{label} {name}");
@@ -85,7 +78,10 @@ fn same(
     Ok(updated)
 }
 
-fn with_color<'a>(o: SensorObservation<'a>, c: &'a Image<u8, 3>) -> SensorObservation<'a> {
+pub(super) fn with_color<'a>(
+    o: SensorObservation<'a>,
+    c: &'a Image<u8, 3>,
+) -> SensorObservation<'a> {
     SensorObservation {
         color: Some(c),
         ..o
@@ -272,22 +268,47 @@ fn tsdf_integrate_neon_matches_scalar_multi_sensor() -> R {
     Ok(())
 }
 
+/// Two agents' batches: every submap's bits and pose, per kernel.
+#[test]
+fn tsdf_integrate_neon_matches_scalar_multi_agent() -> R {
+    let w = world();
+    let data = steps(&w);
+    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
+    let all: Vec<AgentStep<'_>> = (0..data.len())
+        .map(|i| agent_step(&data[i], &frames[i]))
+        .collect();
+    let run = |kernel| -> Result<_, TsdfError> {
+        let mut map = new_map(&w);
+        let mut ws = TsdfWorkspace::new(kernel);
+        let r = map.integrate_batch(&mut ws, &all)?;
+        Ok((snapshot(&map), r))
+    };
+    let (a, ra) = run(TsdfKernel::Scalar)?;
+    let (b, rb) = run(TsdfKernel::Simd)?;
+    let (c, rc) = shared_pool().install(|| run(TsdfKernel::Simd))?;
+    assert_eq!(a.len(), 6);
+    assert!(ra.stats.updated_voxels > 10_000);
+    assert_eq!((&ra, &a), (&rb, &b), "serial");
+    assert_eq!((&ra, &a), (&rc, &c), "pool");
+    Ok(())
+}
+
 /// Root of the NICE-SLAM Replica export (holding `room0/` and
 /// `cam_params.json`).
-const REPLICA_ENV: &str = "KORNIA_TSDF_REPLICA";
+pub(super) const REPLICA_ENV: &str = "KORNIA_TSDF_REPLICA";
 /// Frames used: every fifth of the first 100.
 const REPLICA_FRAMES: usize = 20;
 const REPLICA_STRIDE: usize = 5;
 
 /// Room0 frame `k`: depth (u16, `scale` units per metre), colour and
 /// `world_from_camera` (traj.txt is row-major camera-to-world).
-struct ReplicaFrame {
-    depth: DepthImage<u16>,
-    color: Image<u8, 3>,
-    world_from_camera: Pose3d,
+pub(super) struct ReplicaFrame {
+    pub(super) depth: DepthImage<u16>,
+    pub(super) color: Image<u8, 3>,
+    pub(super) world_from_camera: Pose3d,
 }
 
-fn replica_frames(
+pub(super) fn replica_frames(
     root: &std::path::Path,
     size: ImageSize,
     scale: f32,
@@ -459,6 +480,7 @@ mod lanes {
 }
 
 /// A pool of `n` workers; `start` runs on each worker thread first.
+#[cfg(all(target_arch = "aarch64", feature = "rayon"))]
 fn pool(
     n: usize,
     start: impl Fn(usize) + Send + Sync + 'static,
@@ -475,7 +497,7 @@ fn pool(
 fn tsdf_corrupt_page_table_errors_in_both_kernels() -> R {
     let cam = pinhole(32, 24, 30.0, (0.1, 4.0));
     let d = render(&cam, &Pose3d::IDENTITY, &[tilted_plane()]);
-    let pool = pool(2, |_| {})?;
+    let pool = shared_pool();
     for kernel in [TsdfKernel::Scalar, TsdfKernel::Simd] {
         let mut vol = volume(256);
         let mut ws = TsdfWorkspace::new(kernel);
@@ -491,20 +513,15 @@ fn tsdf_corrupt_page_table_errors_in_both_kernels() -> R {
     Ok(())
 }
 
-#[cfg(target_arch = "aarch64")]
+// Worker FP environments are set through rayon's start handler.
+#[cfg(all(target_arch = "aarch64", feature = "rayon"))]
 mod fp_env {
     use super::*;
     use std::sync::Mutex;
 
-    /// Sets FPCR RMode = round-towards-zero on the calling thread.
-    #[allow(unsafe_code)]
+    /// Sets FPCR RMode = round-towards-zero on this worker, for its lifetime.
     fn round_to_zero() {
-        // SAFETY: reads FPCR, then sets RMode on this (pool worker) thread only.
-        unsafe {
-            let old: u64;
-            std::arch::asm!("mrs {}, fpcr", out(reg) old);
-            std::arch::asm!("msr fpcr, {}", in(reg) old | (0b11 << 22));
-        }
+        set_fp_env(0b11 << 22);
     }
 
     /// `integrate` on worker 0 of `pool` (the caller thread is default).
